@@ -33,20 +33,40 @@ st.set_page_config(
 
 
 def apply_finch_theme():
-    """Applies strict FINCH brand colors (#0A1B32, #0CA69F, #ECA953, #EBFFFF) and clean spacing."""
+    """Applies a unified #0A1B32 logo background and strict FINCH palette across all views."""
     st.markdown(
         f"""
         <style>
-            .stApp {{
-                background-color: {FINCH_NAVY};
-                color: {FINCH_WHITE};
+            html, body, .stApp,
+            [data-testid="stAppViewContainer"],
+            [data-testid="stAppViewContainer"] > .main,
+            [data-testid="stMain"],
+            .main .block-container {{
+                background-color: {FINCH_NAVY} !important;
+                color: {FINCH_WHITE} !important;
+            }}
+            [data-testid="stHeader"],
+            [data-testid="stDecoration"],
+            [data-testid="stToolbar"] {{
+                background-color: {FINCH_NAVY} !important;
+                color: {FINCH_WHITE} !important;
             }}
             [data-testid="stSidebar"] {{
-                background-color: {FINCH_NAVY};
+                background-color: {FINCH_NAVY} !important;
                 border-right: 1px solid rgba(12, 166, 159, 0.35);
             }}
             [data-testid="stSidebar"] * {{
                 color: {FINCH_WHITE};
+            }}
+            /* Unify intro/banner/splash dark boxes with the #0A1B32 logo canvas */
+            [data-testid="stVerticalBlock"] > div:has(> div > [data-testid="stImage"]),
+            .finch-intro-seamless,
+            .finch-intro-seamless > div {{
+                background-color: {FINCH_NAVY} !important;
+            }}
+            [data-testid="stImage"] img {{
+                background-color: {FINCH_NAVY} !important;
+                border-radius: 12px;
             }}
             h1, h2, h3, .finch-heading {{
                 color: {FINCH_WHITE} !important;
@@ -66,14 +86,14 @@ def apply_finch_theme():
                 line-height: 1.5;
             }}
             .finch-card {{
-                background-color: rgba(12, 166, 159, 0.08);
+                background-color: {FINCH_NAVY};
                 border: 1px solid rgba(12, 166, 159, 0.35);
                 border-radius: 12px;
                 padding: 1.15rem 1.25rem;
                 margin-bottom: 1rem;
             }}
             .finch-card-gold {{
-                background-color: rgba(236, 169, 83, 0.10);
+                background-color: {FINCH_NAVY};
                 border: 1px solid rgba(236, 169, 83, 0.55);
                 border-radius: 12px;
                 padding: 1.1rem 1.25rem;
@@ -102,7 +122,7 @@ def apply_finch_theme():
                 margin-bottom: 0.5rem;
             }}
             [data-testid="stMetric"] {{
-                background-color: rgba(12, 166, 159, 0.08);
+                background-color: {FINCH_NAVY};
                 border: 1px solid rgba(12, 166, 159, 0.35);
                 border-radius: 12px;
                 padding: 0.85rem 1rem;
@@ -114,7 +134,7 @@ def apply_finch_theme():
                 color: {FINCH_WHITE} !important;
             }}
             .stTextInput input, .stSelectbox div[data-baseweb="select"] > div {{
-                background-color: rgba(10, 27, 50, 0.9) !important;
+                background-color: {FINCH_NAVY} !important;
                 color: {FINCH_WHITE} !important;
                 border-color: rgba(12, 166, 159, 0.45) !important;
                 border-radius: 8px !important;
@@ -132,7 +152,7 @@ def apply_finch_theme():
                 color: {FINCH_NAVY} !important;
             }}
             .stButton > button:not([kind="primary"]) {{
-                background-color: rgba(10, 27, 50, 0.85) !important;
+                background-color: {FINCH_NAVY} !important;
                 color: {FINCH_WHITE} !important;
                 border: 1px solid rgba(235, 255, 255, 0.35) !important;
                 border-radius: 8px !important;
@@ -156,6 +176,13 @@ def apply_finch_theme():
         """,
         unsafe_allow_html=True,
     )
+
+
+def render_intro_block(mode: str):
+    """Renders show_finch_intro inside a container locked to the #0A1B32 logo background."""
+    st.markdown('<div class="finch-intro-seamless">', unsafe_allow_html=True)
+    show_finch_intro(mode=mode)
+    st.markdown("</div>", unsafe_allow_html=True)
 
 
 apply_finch_theme()
@@ -232,7 +259,7 @@ if "upgrade_prompt_tier" not in st.session_state:
 
 # --- 1. Cinematic Splash Screen State ---
 if st.session_state.nav_state == "splash":
-    show_finch_intro(mode="splash")
+    render_intro_block(mode="splash")
     st.markdown("<br>", unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 1.3, 1])
     with col2:
@@ -243,7 +270,7 @@ if st.session_state.nav_state == "splash":
 
 # --- 2A. Dedicated Forgot Password Page State ---
 if not st.session_state.authenticated and st.session_state.nav_state == "forgot_password":
-    show_finch_intro(mode="banner")
+    render_intro_block(mode="banner")
 
     st.markdown(
         f"""
@@ -312,7 +339,7 @@ if not st.session_state.authenticated and st.session_state.nav_state == "forgot_
 
 # --- 2B. Authentication & Tier Selection Portal State ---
 if not st.session_state.authenticated:
-    show_finch_intro(mode="banner")
+    render_intro_block(mode="banner")
 
     st.markdown(
         f"""
@@ -423,7 +450,7 @@ is_master_admin = (user_email.lower() == MASTER_ADMIN_EMAIL.lower())
 
 # Sidebar Workspace Controls
 with st.sidebar:
-    st.markdown(f"### <span class='finch-gold-text'>FINCH</span> Workspace", unsafe_allow_html=True)
+    st.markdown("### <span class='finch-gold-text'>FINCH</span> Workspace", unsafe_allow_html=True)
     st.markdown(
         f"""
         <div class="finch-card">
