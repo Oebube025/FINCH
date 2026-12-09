@@ -33,7 +33,7 @@ MASTER_ADMIN_EMAIL = "oebube025@gmail.com"
 
 # Initialize Session State Machine
 if "nav_state" not in st.session_state:
-    st.session_state.nav_state = "splash"  # Options: "splash", "auth", "app"
+    st.session_state.nav_state = "splash"  # Options: "splash", "auth", "forgot_password", "app"
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 if "username" not in st.session_state:
@@ -52,7 +52,57 @@ if st.session_state.nav_state == "splash":
             st.rerun()
     st.stop()
 
-# --- 2. Authentication & Tier Selection Portal State ---
+# --- 2A. Dedicated Forgot Password Page State ---
+if not st.session_state.authenticated and st.session_state.nav_state == "forgot_password":
+    show_finch_intro(mode="banner")
+
+    st.markdown("## 🔓 Reset Your FINCH Password")
+    st.markdown("### Create and confirm a new password — your database record updates immediately")
+
+    if not db_connected:
+        st.warning(
+            "Database connection (`DATABASE_URL`) is not active in this environment yet. "
+            "Password reset requires a live Neon PostgreSQL connection."
+        )
+
+    reset_lookup = st.text_input("Registered Username or Business Email", key="fp_lookup")
+    reset_tier = st.selectbox(
+        "Confirm Account Tier",
+        options=["free", "pro", "enterprise"],
+        format_func=lambda x: {
+            "free": "Free Tier",
+            "pro": "Pro Tier",
+            "enterprise": "Enterprise Tier"
+        }[x],
+        key="fp_tier"
+    )
+    new_pw = st.text_input("Create New Password", type="password", key="fp_new_pass")
+    confirm_pw = st.text_input("Confirm New Password", type="password", key="fp_confirm_pass")
+
+    col_save, col_back = st.columns([1.4, 1])
+    with col_save:
+        if st.button("💾 Save New Password", type="primary", use_container_width=True):
+            if not reset_lookup.strip() or not new_pw or not confirm_pw:
+                st.error("Please fill in your username/email and both password fields.")
+            elif len(new_pw) < 6:
+                st.error("Choose a new password with at least 6 characters.")
+            elif new_pw != confirm_pw:
+                st.error("New password and confirmation do not match.")
+            else:
+                ok, msg = reset_user_password(reset_lookup, new_pw, expected_tier=reset_tier)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+    with col_back:
+        if st.button("⬅️ Back to Sign In", use_container_width=True):
+            st.session_state.nav_state = "auth"
+            st.rerun()
+
+    st.stop()
+
+# --- 2B. Authentication & Tier Selection Portal State ---
 if not st.session_state.authenticated:
     show_finch_intro(mode="banner")
 
@@ -72,54 +122,27 @@ if not st.session_state.authenticated:
         login_input = st.text_input("Username or Email", key="login_user")
         login_pass = st.text_input("Password", type="password", key="login_pass")
 
-        if st.button("Sign In", type="primary"):
-            if not login_input or not login_pass:
-                st.error("Please provide both username/email and password.")
-            else:
-                verified_user = verify_user(login_input, login_pass)
-                if verified_user:
-                    st.session_state.authenticated = True
-                    st.session_state.username = verified_user
-                    st.session_state.user_email = get_user_email(verified_user)
-                    st.session_state.nav_state = "app"
-                    st.success(f"Welcome back, {verified_user}!")
-                    st.rerun()
+        col_login_btn, col_forgot_btn = st.columns([1.2, 1])
+        with col_login_btn:
+            if st.button("Sign In", type="primary", use_container_width=True):
+                if not login_input or not login_pass:
+                    st.error("Please provide both username/email and password.")
                 else:
-                    st.error("Invalid credentials. Please check your username/email or password.")
-
-        st.markdown("---")
-        with st.expander("🔓 Forgot Password? Reset & Save to Database"):
-            st.caption(
-                "Enter your registered username or business email, confirm your account tier, "
-                "and set a new password. FINCH hashes it and updates your database record immediately."
-            )
-            reset_lookup = st.text_input("Registered Username or Email", key="reset_lookup")
-            reset_tier = st.selectbox(
-                "Confirm Account Tier",
-                options=["free", "pro", "enterprise"],
-                format_func=lambda x: {
-                    "free": "Free Tier",
-                    "pro": "Pro Tier",
-                    "enterprise": "Enterprise Tier"
-                }[x],
-                key="reset_tier"
-            )
-            new_pw = st.text_input("New Password", type="password", key="reset_new_pass")
-            confirm_pw = st.text_input("Confirm New Password", type="password", key="reset_confirm_pass")
-
-            if st.button("Update Password in Database", key="btn_reset_password"):
-                if not reset_lookup.strip() or not new_pw or not confirm_pw:
-                    st.error("Please fill in your username/email and both new password fields.")
-                elif len(new_pw) < 6:
-                    st.error("Choose a new password with at least 6 characters.")
-                elif new_pw != confirm_pw:
-                    st.error("New password and confirmation do not match.")
-                else:
-                    ok, msg = reset_user_password(reset_lookup, new_pw, expected_tier=reset_tier)
-                    if ok:
-                        st.success(msg)
+                    verified_user = verify_user(login_input, login_pass)
+                    if verified_user:
+                        st.session_state.authenticated = True
+                        st.session_state.username = verified_user
+                        st.session_state.user_email = get_user_email(verified_user)
+                        st.session_state.nav_state = "app"
+                        st.success(f"Welcome back, {verified_user}!")
+                        st.rerun()
                     else:
-                        st.error(msg)
+                        st.error("Invalid credentials. Please check your username/email or password.")
+
+        with col_forgot_btn:
+            if st.button("Forgot Password", use_container_width=True):
+                st.session_state.nav_state = "forgot_password"
+                st.rerun()
 
     with tab_signup:
         st.subheader("Create a New Account & Select Your Tier")
