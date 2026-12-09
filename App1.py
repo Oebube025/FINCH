@@ -12,7 +12,7 @@ from simulator import run_simulation
 from deck_builder import create_executive_deck
 from finch_intro import show_finch_intro
 from database import (
-    init_db, create_user, verify_user, get_user_email,
+    init_db, create_user, verify_user, reset_user_password, get_user_email,
     save_audit_history_db, load_user_history_db,
     get_user_tier, update_user_tier, check_and_increment_daily_usage
 )
@@ -26,7 +26,7 @@ st.set_page_config(
 )
 
 # Initialize database connection
-init_db()
+db_connected = init_db()
 
 # Master Admin Configuration
 MASTER_ADMIN_EMAIL = "oebube025@gmail.com"
@@ -59,6 +59,12 @@ if not st.session_state.authenticated:
     st.markdown("## 🦅 Welcome to FINCH")
     st.markdown("### Secure Executive Spreadsheet Analyzer & Fractional CFO Suite")
 
+    if not db_connected:
+        st.warning(
+            "Database connection (`DATABASE_URL`) is not active in this environment yet. "
+            "Sign-in, registration, and password reset require a live Neon PostgreSQL connection."
+        )
+
     tab_login, tab_signup = st.tabs(["🔑 Sign In", "📝 Create Account & Choose Tier"])
 
     with tab_login:
@@ -80,6 +86,40 @@ if not st.session_state.authenticated:
                     st.rerun()
                 else:
                     st.error("Invalid credentials. Please check your username/email or password.")
+
+        st.markdown("---")
+        with st.expander("🔓 Forgot Password? Reset & Save to Database"):
+            st.caption(
+                "Enter your registered username or business email, confirm your account tier, "
+                "and set a new password. FINCH hashes it and updates your database record immediately."
+            )
+            reset_lookup = st.text_input("Registered Username or Email", key="reset_lookup")
+            reset_tier = st.selectbox(
+                "Confirm Account Tier",
+                options=["free", "pro", "enterprise"],
+                format_func=lambda x: {
+                    "free": "Free Tier",
+                    "pro": "Pro Tier",
+                    "enterprise": "Enterprise Tier"
+                }[x],
+                key="reset_tier"
+            )
+            new_pw = st.text_input("New Password", type="password", key="reset_new_pass")
+            confirm_pw = st.text_input("Confirm New Password", type="password", key="reset_confirm_pass")
+
+            if st.button("Update Password in Database", key="btn_reset_password"):
+                if not reset_lookup.strip() or not new_pw or not confirm_pw:
+                    st.error("Please fill in your username/email and both new password fields.")
+                elif len(new_pw) < 6:
+                    st.error("Choose a new password with at least 6 characters.")
+                elif new_pw != confirm_pw:
+                    st.error("New password and confirmation do not match.")
+                else:
+                    ok, msg = reset_user_password(reset_lookup, new_pw, expected_tier=reset_tier)
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.error(msg)
 
     with tab_signup:
         st.subheader("Create a New Account & Select Your Tier")
@@ -109,7 +149,7 @@ if not st.session_state.authenticated:
                 if success:
                     st.success("Account created successfully! You can now sign in using the 'Sign In' tab.")
                 else:
-                    st.error("Registration failed. Username or email may already be taken.")
+                    st.error("Registration failed. Username or email may already be taken, or the database is unreachable.")
 
     if st.button("⬅️ Back to Welcome Splash"):
         st.session_state.nav_state = "splash"

@@ -3,7 +3,7 @@ database.py - FINCH Neon PostgreSQL Data Access Layer
 """
 import os
 from datetime import date
-from typing import Optional
+from typing import Optional, Tuple
 import bcrypt
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -199,6 +199,63 @@ def verify_user(username_or_email: str, password: str) -> Optional[str]:
     except Exception as e:
         print(f"Verify user error: {e}")
         return None
+    finally:
+        conn.close()
+
+
+def reset_user_password(
+    username_or_email: str,
+    new_password: str,
+    expected_tier: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Finds an existing tenant by username or email, verifies the selected tier
+    when provided, hashes the new password with bcrypt, and updates password_hash in Neon.
+    """
+    lookup = (username_or_email or "").strip().lower()
+    if not lookup or not new_password:
+        return False, "Please provide both your username/email and a new password."
+
+    conn = db_manager.get_connection()
+    if not conn:
+        return False, "Database connection unavailable. Please check DATABASE_URL."
+
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, username, email, tier
+                    FROM tenants
+                    WHERE username = %s OR email = %s
+                    LIMIT 1;
+                    """,
+                    (lookup, lookup),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return False, "No account found with that username or email."
+
+                current_tier = (row.get("tier") or "free").strip().lower()
+                if expected_tier and expected_tier.strip().lower() != current_tier:
+                    return False, "Account details did not match an existing record."
+
+                new_hash = _hash_password(new_password)
+                cur.execute(
+                    """
+                    UPDATE tenants
+                    SET password_hash = %s
+                    WHERE id = %s;
+                    """,
+                    (new_hash, row["id"]),
+                )
+
+        user_email = row.get("email") or lookup
+        log_tenant_activity(user_email, "Password reset completed")
+        return True, "Password updated in database! You can now sign in with your new password."
+    except Exception as e:
+        print(f"Reset password error: {e}")
+        return False, "Could not update password in the database due to an internal error."
     finally:
         conn.close()
 
