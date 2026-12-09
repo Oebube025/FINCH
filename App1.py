@@ -12,8 +12,8 @@ from simulator import run_simulation
 from deck_builder import create_executive_deck
 from finch_intro import show_finch_intro
 from database import (
-    init_db, create_user, verify_user, get_user_email, 
-    save_audit_history_db, load_user_history_db, 
+    init_db, create_user, verify_user, get_user_email,
+    save_audit_history_db, load_user_history_db,
     get_user_tier, update_user_tier, check_and_increment_daily_usage
 )
 
@@ -55,17 +55,17 @@ if st.session_state.nav_state == "splash":
 # --- 2. Authentication & Tier Selection Portal State ---
 if not st.session_state.authenticated:
     show_finch_intro(mode="banner")
-    
+
     st.markdown("## 🦅 Welcome to FINCH")
     st.markdown("### Secure Executive Spreadsheet Analyzer & Fractional CFO Suite")
-    
+
     tab_login, tab_signup = st.tabs(["🔑 Sign In", "📝 Create Account & Choose Tier"])
-    
+
     with tab_login:
         st.subheader("Sign In to Your Workspace")
         login_input = st.text_input("Username or Email", key="login_user")
         login_pass = st.text_input("Password", type="password", key="login_pass")
-        
+
         if st.button("Sign In", type="primary"):
             if not login_input or not login_pass:
                 st.error("Please provide both username/email and password.")
@@ -86,7 +86,7 @@ if not st.session_state.authenticated:
         new_user = st.text_input("Choose Username", key="signup_user")
         new_email = st.text_input("Business Email", key="signup_email")
         new_pass = st.text_input("Choose Password", type="password", key="signup_pass")
-        
+
         selected_tier = st.selectbox(
             "Select Subscription Tier",
             options=["free", "pro", "enterprise"],
@@ -96,9 +96,9 @@ if not st.session_state.authenticated:
                 "enterprise": "Enterprise Tier (₦99,000 / mo) - Full Team & Multi-Tenant Access"
             }[x]
         )
-        
+
         st.caption("By registering, you agree to FINCH's terms of service and multi-tenant data privacy policies.")
-        
+
         if st.button("Register Account", type="primary"):
             if not new_user or not new_email or not new_pass:
                 st.error("All fields are required to register.")
@@ -110,11 +110,11 @@ if not st.session_state.authenticated:
                     st.success("Account created successfully! You can now sign in using the 'Sign In' tab.")
                 else:
                     st.error("Registration failed. Username or email may already be taken.")
-                    
+
     if st.button("⬅️ Back to Welcome Splash"):
         st.session_state.nav_state = "splash"
         st.rerun()
-        
+
     st.stop()
 
 # --- 3. Authenticated Dashboard Experience (Original UI + Phase 4 Backend) ---
@@ -127,7 +127,7 @@ with st.sidebar:
     st.markdown("### 🦅 FINCH Workspace")
     st.write(f"**User:** {st.session_state.username}")
     st.write(f"**Email:** {user_email}")
-    
+
     if is_master_admin:
         st.markdown("⭐ **Status:** Master Admin (`Full Access`)")
     else:
@@ -138,7 +138,7 @@ with st.sidebar:
                 update_user_tier(user_email, "pro")
                 st.success("Upgraded to Pro! Refreshing...")
                 st.rerun()
-                
+
     if st.button("🔒 Sign Out"):
         st.session_state.authenticated = False
         st.session_state.username = ""
@@ -175,23 +175,23 @@ outliers = detect_outliers(cleaned_df)
 
 # Navigation Tabs
 tab_audit, tab_simulator, tab_deck, tab_history = st.tabs([
-    "📊 Financial Audit & AI Advisor", 
-    "🧮 What-If Simulator", 
-    "📈 Executive PPTX Deck", 
+    "📊 Financial Audit & AI Advisor",
+    "🧮 What-If Simulator",
+    "📈 Executive PPTX Deck",
     "📜 Audit History"
 ])
 
 with tab_audit:
     st.header("Executive Financial Health & Advisory")
-    
+
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Total Revenue", f"₦{totals.get('total_revenue', 0):,.2f}")
     col2.metric("Net Profit", f"₦{totals.get('net_profit', 0):,.2f}")
     col3.metric("Profit Margin", f"{totals.get('profit_margin', 0):.2f}%")
     col4.metric("Health Score", f"{health_score}/100")
-    
+
     st.markdown("---")
-    
+
     if st.button("🚀 Run AI CFO Advisory Audit", type="primary"):
         # Check daily usage limit for free tier users (unless master admin)
         if not is_master_admin and user_tier == "free":
@@ -199,7 +199,7 @@ with tab_audit:
             if not allowed:
                 st.error("🔒 **Daily Free Limit Reached!**")
                 st.warning("You have exhausted your **5 free analyses** for today. Upgrade to the **Pro Tier (₦14,999/mo)** for unlimited uploads, or come back tomorrow for 5 fresh free uses!")
-                
+
                 with st.expander("⭐ Upgrade Your Account Now", expanded=True):
                     st.write("Unlock unlimited executive insights, scenario modeling, and full PowerPoint deck generators.")
                     if st.button("Confirm Pro Upgrade (₦14,999/mo)"):
@@ -209,22 +209,26 @@ with tab_audit:
                 st.stop()
 
         with st.spinner("Analyzing spreadsheet data and generating fractional CFO brief..."):
-            advisory_text = f"Executive Audit generated for {uploaded_file.name}. Total Revenue: ₦{totals.get('total_revenue', 0):,.2f}, Net Profit: ₦{totals.get('net_profit', 0):,.2f}."
+            advisory_text = (
+                f"Executive Audit generated for {uploaded_file.name}. "
+                f"Total Revenue: ₦{totals.get('total_revenue', 0):,.2f}, "
+                f"Net Profit: ₦{totals.get('net_profit', 0):,.2f}."
+            )
             st.success("Audit complete!")
             st.markdown(advisory_text)
-            
+
             # Save to history database
             save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, advisory_text)
 
 with tab_simulator:
     st.header("What-If Scenario Simulator")
     st.write("Test revenue and cost adjustments to forecast future margins.")
-    
+
     rev_adj = st.slider("Revenue Adjustment (%)", -50, 50, 10)
     cost_adj = st.slider("Cost Adjustment (%)", -50, 50, -5)
-    
+
     sim_res = run_simulation(totals, rev_adj, cost_adj)
-    
+
     col_a, col_b, col_c = st.columns(3)
     col_a.metric("Simulated Revenue", f"₦{sim_res['revenue']:,.2f}", f"{rev_adj}%")
     col_b.metric("Simulated Costs", f"₦{sim_res['costs']:,.2f}", f"{cost_adj}%")
@@ -232,12 +236,31 @@ with tab_simulator:
 
 with tab_deck:
     st.header("12-Slide Executive PowerPoint Deck Generator")
-    
+
     if is_master_admin or user_tier in ["pro", "enterprise"]:
         st.write("Generate a board-ready executive presentation deck complete with native charts and metrics.")
         if st.button("Generate & Download Executive PPTX"):
             with st.spinner("Building executive presentation..."):
-                deck_bytes = create_executive_deck(cleaned_df, totals, health_score)
+                facts_payload = {
+                    "totals": {
+                        "total_revenue": totals.get("total_revenue", 0.0),
+                        "total_costs": totals.get("total_costs", 0.0),
+                        "net_profit": totals.get("net_profit", 0.0),
+                        "profit_margin": totals.get("profit_margin", 0.0),
+                        "cost_known": True,
+                    },
+                    "metadata": {
+                        "data_health_index": int(round(health_score)),
+                        "total_rows": int(len(cleaned_df)),
+                    },
+                    "revenue_by_category": {},
+                    "trend": {"points": []},
+                }
+                deck_bytes = create_executive_deck(
+                    facts_payload,
+                    currency="₦",
+                    filename=uploaded_file.name,
+                )
                 st.download_button(
                     label="📥 Download .pptx Deck",
                     data=deck_bytes,

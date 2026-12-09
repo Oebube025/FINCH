@@ -1,149 +1,271 @@
 """
-database.py - FINCH Supabase & Multi-Tenant Persistence Layer (Phase 4 Edition)
+database.py - FINCH Neon PostgreSQL Data Access Layer
 """
 import os
 from datetime import date
 from typing import Optional
-from supabase import create_client, Client
+import bcrypt
+import psycopg2
+from psycopg2.extras import RealDictCursor
+
+
+def _hash_password(plain_password: str) -> str:
+    pw_bytes = plain_password.encode("utf-8")[:72]
+    hashed = bcrypt.hashpw(pw_bytes, bcrypt.gensalt(rounds=12))
+    return hashed.decode("utf-8")
+
+
+def _verify_password(plain_password: str, stored_value: Optional[str]) -> bool:
+    if not plain_password or not stored_value:
+        return False
+    pw_bytes = plain_password.encode("utf-8")[:72]
+    try:
+        if stored_value.startswith(("$2a$", "$2b$", "$2y$")):
+            return bcrypt.checkpw(pw_bytes, stored_value.encode("utf-8"))
+        # Fallback if a legacy plain string was ever stored
+        return plain_password == stored_value
+    except Exception:
+        return False
+
 
 class DatabaseManager:
     def __init__(self):
-        # Securely loading from environment variables or Streamlit secrets
-        self.url = os.getenv("SUPABASE_URL")
-        self.key = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        self._client: Optional[Client] = None
+        self._conn = None
 
-    def get_client(self) -> Optional[Client]:
-        if not self.url or not self.key:
+    def get_connection(self):
+        url = os.getenv("DATABASE_URL")
+        if not url:
             return None
-        if not self._client:
-            try:
-                self._client = create_client(self.url, self.key)
-            except Exception as e:
-                print(f"Supabase connection error: {e}")
-                return None
-        return self._client
+        try:
+            return psycopg2.connect(url, cursor_factory=RealDictCursor)
+        except Exception as e:
+            print(f"Neon PostgreSQL connection error: {e}")
+            return None
+
 
 db_manager = DatabaseManager()
 
-def init_db():
-    return db_manager.get_client() is not None
 
-def save_scenario_db(user: str, scenario_name: str, data_key: str, res: dict):
-    client = db_manager.get_client()
-    if not client:
+def init_db() -> bool:
+    """Checks that DATABASE_URL is configured and Neon responds to a simple query."""
+    conn = db_manager.get_connection()
+    if not conn:
         return False
     try:
-        data = {
-            "user_id": user,
-            "scenario_name": scenario_name,
-            "data_key": data_key,
-            "revenue": res.get("revenue"),
-            "costs": res.get("costs"),
-            "net_profit": res.get("net_profit"),
-            "profit_margin": res.get("profit_margin")
-        }
-        client.table("scenarios").insert(data).execute()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 AS ok;")
+                row = cur.fetchone()
+                return bool(row and row.get("ok") == 1)
+    except Exception as e:
+        print(f"Neon health check failed: {e}")
+        return False
+    finally:
+        conn.close()
+
+
+def save_scenario_db(user: str, scenario_name: str, data_key: str, res: dict) -> bool:
+    conn = db_manager.get_connection()
+    if not conn:
+        return False
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO scenarios (user_id, scenario_name, data_key, revenue, costs, net_profit, profit_margin)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s);
+                    """,
+                    (
+                        user,
+                        scenario_name,
+                        data_key,
+                        res.get("revenue"),
+                        res.get("costs"),
+                        res.get("net_profit"),
+                        res.get("profit_margin"),
+                    ),
+                )
         return True
     except Exception as e:
         print(f"Failed to save scenario: {e}")
         return False
+    finally:
+        conn.close()
+
 
 def load_scenarios_db(user: str, data_key: str) -> list:
-    client = db_manager.get_client()
-    if not client:
+    conn = db_manager.get_connection()
+    if not conn:
         return []
     try:
-        res = client.table("scenarios").select("*").eq("user_id", user).eq("data_key", data_key).execute()
-        return res.data or []
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM scenarios WHERE user_id = %s AND data_key = %s ORDER BY id DESC;",
+                    (user, data_key),
+                )
+                return [dict(row) for row in cur.fetchall()]
     except Exception as e:
         print(f"Failed to load scenarios: {e}")
         return []
+    finally:
+        conn.close()
+
 
 def delete_scenarios_db(user: str, data_key: str):
-    client = db_manager.get_client()
-    if not client:
+    conn = db_manager.get_connection()
+    if not conn:
         return
     try:
-        client.table("scenarios").delete().eq("user_id", user).eq("data_key", data_key).execute()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM scenarios WHERE user_id = %s AND data_key = %s;",
+                    (user, data_key),
+                )
     except Exception as e:
         print(f"Failed to delete scenarios: {e}")
+    finally:
+        conn.close()
+
 
 def log_tenant_activity(email: str, activity: str, increment_upload: bool = False):
-    client = db_manager.get_client()
-    if not client:
+    conn = db_manager.get_connection()
+    if not conn:
         return
     try:
-        data = {"email": email, "activity": activity}
-        client.table("tenant_activity").insert(data).execute()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO tenant_activity (email, activity) VALUES (%s, %s);",
+                    (email.strip().lower(), activity),
+                )
     except Exception as e:
         print(f"Failed to log activity: {e}")
+    finally:
+        conn.close()
 
-def create_user(username: str, email: str, password_hash: str, tier: str = "free") -> bool:
-    client = db_manager.get_client()
-    if not client:
+
+def create_user(username: str, email: str, password: str, tier: str = "free") -> bool:
+    conn = db_manager.get_connection()
+    if not conn:
         return False
     try:
-        client.table("tenants").insert({
-            "username": username.strip().lower(),
-            "email": email.strip().lower(),
-            "password_hash": password_hash,
-            "tier": tier.strip().lower()
-        }).execute()
+        hashed_pw = _hash_password(password)
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO tenants (username, email, password_hash, tier)
+                    VALUES (%s, %s, %s, %s);
+                    """,
+                    (
+                        username.strip().lower(),
+                        email.strip().lower(),
+                        hashed_pw,
+                        tier.strip().lower(),
+                    ),
+                )
         return True
     except Exception as e:
         print(f"Create user error: {e}")
         return False
+    finally:
+        conn.close()
 
-def verify_user(username_or_email: str, password_hash: str) -> Optional[str]:
-    client = db_manager.get_client()
-    if not client:
+
+def verify_user(username_or_email: str, password: str) -> Optional[str]:
+    conn = db_manager.get_connection()
+    if not conn:
         return None
     try:
-        q = client.table("tenants").select("username, email, password_hash").or_(
-            f"username.eq.{username_or_email.strip().lower()},email.eq.{username_or_email.strip().lower()}"
-        ).execute()
-        if q.data and len(q.data) > 0:
-            user_record = q.data[0]
-            if user_record.get("password_hash") == password_hash:
-                return user_record.get("username")
+        lookup = username_or_email.strip().lower()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT username, password_hash
+                    FROM tenants
+                    WHERE username = %s OR email = %s
+                    LIMIT 1;
+                    """,
+                    (lookup, lookup),
+                )
+                row = cur.fetchone()
+                if row and _verify_password(password, row.get("password_hash")):
+                    return row.get("username")
         return None
     except Exception as e:
         print(f"Verify user error: {e}")
         return None
+    finally:
+        conn.close()
+
 
 def get_user_email(username: str) -> str:
-    client = db_manager.get_client()
-    if not client:
-        return f"{username}@finch.local"
+    clean_user = username.strip().lower()
+    conn = db_manager.get_connection()
+    if not conn:
+        return f"{clean_user}@finch.local"
     try:
-        q = client.table("tenants").select("email").eq("username", username.strip().lower()).execute()
-        if q.data and len(q.data) > 0:
-            return q.data[0].get("email", f"{username}@finch.local")
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT email FROM tenants WHERE username = %s LIMIT 1;",
+                    (clean_user,),
+                )
+                row = cur.fetchone()
+                if row and row.get("email"):
+                    return row["email"]
     except Exception:
         pass
-    return f"{username}@finch.local"
+    finally:
+        conn.close()
+    return f"{clean_user}@finch.local"
+
 
 def get_user_tier(email: str) -> str:
-    client = db_manager.get_client()
-    if not client:
+    if not email:
+        return "free"
+    conn = db_manager.get_connection()
+    if not conn:
         return "free"
     try:
-        q = client.table("tenants").select("tier").eq("email", email.strip().lower()).execute()
-        if q.data and len(q.data) > 0:
-            return q.data[0].get("tier", "free")
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT tier FROM tenants WHERE email = %s LIMIT 1;",
+                    (email.strip().lower(),),
+                )
+                row = cur.fetchone()
+                if row and row.get("tier"):
+                    return row["tier"]
     except Exception:
         pass
+    finally:
+        conn.close()
     return "free"
 
+
 def update_user_tier(email: str, new_tier: str):
-    client = db_manager.get_client()
-    if not client:
+    if not email:
+        return
+    conn = db_manager.get_connection()
+    if not conn:
         return
     try:
-        client.table("tenants").update({"tier": new_tier.lower()}).eq("email", email.strip().lower()).execute()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE tenants SET tier = %s WHERE email = %s;",
+                    (new_tier.strip().lower(), email.strip().lower()),
+                )
     except Exception as e:
         print(f"Failed to update tier: {e}")
+    finally:
+        conn.close()
+
 
 def check_and_increment_daily_usage(email: str, tier: str) -> bool:
     """
@@ -152,61 +274,108 @@ def check_and_increment_daily_usage(email: str, tier: str) -> bool:
     """
     if not email:
         return False
-        
-    if tier.lower() in ["pro", "enterprise", "admin"]:
+
+    if (tier or "").lower() in ["pro", "enterprise", "admin"]:
         return True
 
-    client = db_manager.get_client()
-    if not client:
+    conn = db_manager.get_connection()
+    if not conn:
         return True
 
+    clean_email = email.strip().lower()
     today_str = date.today().isoformat()
 
     try:
-        res = client.table("tenant_usage").select("*").eq("email", email.strip().lower()).eq("usage_date", today_str).execute()
-        
-        if res.data and len(res.data) > 0:
-            current_count = res.data[0].get("uses_count", 0)
-            if current_count >= 5:
-                return False
-            else:
-                client.table("tenant_usage").update({"uses_count": current_count + 1}).eq("email", email.strip().lower()).eq("usage_date", today_str).execute()
-                return True
-        else:
-            client.table("tenant_usage").insert({
-                "email": email.strip().lower(),
-                "usage_date": today_str,
-                "uses_count": 1
-            }).execute()
-            return True
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT uses_count
+                    FROM tenant_usage
+                    WHERE email = %s AND usage_date = %s;
+                    """,
+                    (clean_email, today_str),
+                )
+                row = cur.fetchone()
+
+                if row:
+                    current_count = row.get("uses_count", 0)
+                    if current_count >= 5:
+                        return False
+                    cur.execute(
+                        """
+                        UPDATE tenant_usage
+                        SET uses_count = %s
+                        WHERE email = %s AND usage_date = %s;
+                        """,
+                        (current_count + 1, clean_email, today_str),
+                    )
+                    return True
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO tenant_usage (email, usage_date, uses_count)
+                        VALUES (%s, %s, 1);
+                        """,
+                        (clean_email, today_str),
+                    )
+                    return True
     except Exception as e:
         print(f"Usage check error: {e}")
         return True
+    finally:
+        conn.close()
+
 
 def save_audit_history_db(email: str, report_type: str, file_name: str, totals: dict, advisory: str):
-    client = db_manager.get_client()
-    if not client:
+    conn = db_manager.get_connection()
+    if not conn:
         return
     try:
-        data = {
-            "email": email,
-            "file_name": file_name,
-            "total_revenue": totals.get("total_revenue", 0.0),
-            "net_profit": totals.get("net_profit", 0.0),
-            "profit_margin": totals.get("profit_margin", 0.0),
-            "advisory": advisory
-        }
-        client.table("tenant_audits").insert(data).execute()
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO tenant_audits (email, file_name, total_revenue, net_profit, profit_margin, advisory)
+                    VALUES (%s, %s, %s, %s, %s, %s);
+                    """,
+                    (
+                        email.strip().lower(),
+                        file_name,
+                        float(totals.get("total_revenue", 0.0) or 0.0),
+                        float(totals.get("net_profit", 0.0) or 0.0),
+                        float(totals.get("profit_margin", 0.0) or 0.0),
+                        advisory,
+                    ),
+                )
     except Exception as e:
         print(f"Failed to save audit history: {e}")
+    finally:
+        conn.close()
+
 
 def load_user_history_db(email: str) -> list:
-    client = db_manager.get_client()
-    if not client:
+    if not email:
+        return []
+    conn = db_manager.get_connection()
+    if not conn:
         return []
     try:
-        res = client.table("tenant_audits").select("*").eq("email", email).order("timestamp", desc=True).limit(20).execute()
-        return res.data or []
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT *
+                    FROM tenant_audits
+                    WHERE email = %s
+                    ORDER BY timestamp DESC
+                    LIMIT 20;
+                    """,
+                    (email.strip().lower(),),
+                )
+                return [dict(row) for row in cur.fetchall()]
     except Exception as e:
         print(f"Failed to load user history: {e}")
         return []
+    finally:
+        conn.close()
