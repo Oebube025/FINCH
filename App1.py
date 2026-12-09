@@ -17,6 +17,12 @@ from database import (
     get_user_tier, update_user_tier, check_and_increment_daily_usage
 )
 
+# Strict FINCH Logo Palette (#0A1B32, #0CA69F, #ECA953, #EBFFFF)
+FINCH_NAVY = "#0A1B32"
+FINCH_TEAL = "#0CA69F"
+FINCH_GOLD = "#ECA953"
+FINCH_WHITE = "#EBFFFF"
+
 # Page Configuration
 st.set_page_config(
     page_title="FINCH | Executive Financial Intelligence",
@@ -24,6 +30,135 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+
+def apply_finch_theme():
+    """Applies strict FINCH brand colors (#0A1B32, #0CA69F, #ECA953, #EBFFFF) and clean spacing."""
+    st.markdown(
+        f"""
+        <style>
+            .stApp {{
+                background-color: {FINCH_NAVY};
+                color: {FINCH_WHITE};
+            }}
+            [data-testid="stSidebar"] {{
+                background-color: {FINCH_NAVY};
+                border-right: 1px solid rgba(12, 166, 159, 0.35);
+            }}
+            [data-testid="stSidebar"] * {{
+                color: {FINCH_WHITE};
+            }}
+            h1, h2, h3, .finch-heading {{
+                color: {FINCH_WHITE} !important;
+                letter-spacing: -0.01em;
+            }}
+            .finch-gold-text {{
+                color: {FINCH_GOLD} !important;
+                font-weight: 700;
+            }}
+            .finch-teal-text {{
+                color: {FINCH_TEAL} !important;
+                font-weight: 600;
+            }}
+            .finch-muted {{
+                color: rgba(235, 255, 255, 0.78);
+                font-size: 0.95rem;
+                line-height: 1.5;
+            }}
+            .finch-card {{
+                background-color: rgba(12, 166, 159, 0.08);
+                border: 1px solid rgba(12, 166, 159, 0.35);
+                border-radius: 12px;
+                padding: 1.15rem 1.25rem;
+                margin-bottom: 1rem;
+            }}
+            .finch-card-gold {{
+                background-color: rgba(236, 169, 83, 0.10);
+                border: 1px solid rgba(236, 169, 83, 0.55);
+                border-radius: 12px;
+                padding: 1.1rem 1.25rem;
+                margin-bottom: 1rem;
+            }}
+            .finch-badge-teal {{
+                display: inline-block;
+                background-color: rgba(12, 166, 159, 0.18);
+                color: {FINCH_TEAL};
+                border: 1px solid {FINCH_TEAL};
+                border-radius: 999px;
+                padding: 0.2rem 0.7rem;
+                font-size: 0.78rem;
+                font-weight: 600;
+                margin-bottom: 0.5rem;
+            }}
+            .finch-badge-gold {{
+                display: inline-block;
+                background-color: rgba(236, 169, 83, 0.18);
+                color: {FINCH_GOLD};
+                border: 1px solid {FINCH_GOLD};
+                border-radius: 999px;
+                padding: 0.2rem 0.7rem;
+                font-size: 0.78rem;
+                font-weight: 600;
+                margin-bottom: 0.5rem;
+            }}
+            [data-testid="stMetric"] {{
+                background-color: rgba(12, 166, 159, 0.08);
+                border: 1px solid rgba(12, 166, 159, 0.35);
+                border-radius: 12px;
+                padding: 0.85rem 1rem;
+            }}
+            [data-testid="stMetricLabel"] {{
+                color: rgba(235, 255, 255, 0.80) !important;
+            }}
+            [data-testid="stMetricValue"] {{
+                color: {FINCH_WHITE} !important;
+            }}
+            .stTextInput input, .stSelectbox div[data-baseweb="select"] > div {{
+                background-color: rgba(10, 27, 50, 0.9) !important;
+                color: {FINCH_WHITE} !important;
+                border-color: rgba(12, 166, 159, 0.45) !important;
+                border-radius: 8px !important;
+            }}
+            .stButton > button[kind="primary"] {{
+                background-color: {FINCH_TEAL} !important;
+                color: {FINCH_NAVY} !important;
+                border: 1px solid {FINCH_TEAL} !important;
+                font-weight: 700 !important;
+                border-radius: 8px !important;
+            }}
+            .stButton > button[kind="primary"]:hover {{
+                background-color: {FINCH_GOLD} !important;
+                border-color: {FINCH_GOLD} !important;
+                color: {FINCH_NAVY} !important;
+            }}
+            .stButton > button:not([kind="primary"]) {{
+                background-color: rgba(10, 27, 50, 0.85) !important;
+                color: {FINCH_WHITE} !important;
+                border: 1px solid rgba(235, 255, 255, 0.35) !important;
+                border-radius: 8px !important;
+            }}
+            .stButton > button:not([kind="primary"]):hover {{
+                border-color: {FINCH_GOLD} !important;
+                color: {FINCH_GOLD} !important;
+            }}
+            .stTabs [data-baseweb="tab"] {{
+                color: rgba(235, 255, 255, 0.72) !important;
+                font-weight: 600;
+            }}
+            .stTabs [aria-selected="true"] {{
+                color: {FINCH_GOLD} !important;
+                border-bottom-color: {FINCH_GOLD} !important;
+            }}
+            hr {{
+                border-color: rgba(235, 255, 255, 0.16) !important;
+            }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+apply_finch_theme()
 
 # Initialize database connection
 db_connected = init_db()
@@ -47,24 +182,39 @@ def render_payment_required_prompt(target_tier: str, user_email: str, is_master_
     price_label = PLAN_PRICING.get(clean_tier, "Custom")
 
     if is_master_admin:
-        if PAYMENT_GATEWAY_ENABLED:
-            st.info(f"Admin override active: you can assign **{clean_tier.upper()}** directly.")
-        else:
-            st.warning(
-                f"Flutterwave payment gateway is currently disabled for regular users. "
-                f"As Master Admin, you can still set **{clean_tier.upper()}** directly for testing."
-            )
+        st.markdown(
+            f"""
+            <div class="finch-card-gold">
+                <span class="finch-badge-gold">MASTER ADMIN OVERRIDE</span>
+                <div class="finch-muted">
+                    Flutterwave checkout is paused for regular accounts, but you can assign
+                    <strong style="color:{FINCH_GOLD};">{clean_tier.upper()}</strong> directly for testing.
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
         if st.button(f"🛠️ Admin Set Tier to {clean_tier.upper()}", key=f"admin_set_{clean_tier}_{user_email}"):
             update_user_tier(user_email, clean_tier)
             st.success(f"Account tier updated to {clean_tier.upper()}. Refreshing...")
             st.rerun()
         return
 
-    st.error(f"💳 **Payment Required to Upgrade to {clean_tier.upper()} ({price_label})**")
-    st.warning(
-        f"To upgrade to **{clean_tier.upper()} ({price_label})**, payment must be completed and verified. "
-        "Flutterwave payment checkout has not been connected yet, so automatic upgrades are paused "
-        "for all non-admin accounts until the payment gateway is enabled."
+    st.markdown(
+        f"""
+        <div class="finch-card-gold">
+            <span class="finch-badge-gold">PAYMENT REQUIRED • {price_label}</span>
+            <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.35rem;">
+                Upgrade to {clean_tier.upper()} Requires Payment
+            </div>
+            <div class="finch-muted">
+                To unlock <strong style="color:{FINCH_WHITE};">{clean_tier.upper()} ({price_label})</strong>, payment must
+                be completed and verified. Flutterwave checkout is not active yet, so automatic upgrades
+                remain locked for non-admin accounts until the payment gateway is connected.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
 
@@ -84,7 +234,7 @@ if "upgrade_prompt_tier" not in st.session_state:
 if st.session_state.nav_state == "splash":
     show_finch_intro(mode="splash")
     st.markdown("<br>", unsafe_allow_html=True)
-    col1, col2, col3 = st.columns([1, 1.2, 1])
+    col1, col2, col3 = st.columns([1, 1.3, 1])
     with col2:
         if st.button("🚀 Get Started / Enter Workspace", type="primary", use_container_width=True):
             st.session_state.nav_state = "auth"
@@ -95,13 +245,32 @@ if st.session_state.nav_state == "splash":
 if not st.session_state.authenticated and st.session_state.nav_state == "forgot_password":
     show_finch_intro(mode="banner")
 
-    st.markdown("## 🔓 Reset Your FINCH Password")
-    st.markdown("### Create and confirm a new password — your database record updates immediately")
+    st.markdown(
+        f"""
+        <div class="finch-card">
+            <span class="finch-badge-gold">ACCOUNT RECOVERY</span>
+            <h2 style="margin:0.2rem 0 0.35rem 0;">Reset Your FINCH Password</h2>
+            <div class="finch-muted">
+                Verify your account details, create a new password, and confirm it. Your updated
+                password hash is saved to the database immediately.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     if not db_connected:
-        st.warning(
-            "Database connection (`DATABASE_URL`) is not active in this environment yet. "
-            "Password reset requires a live Neon PostgreSQL connection."
+        st.markdown(
+            f"""
+            <div class="finch-card-gold">
+                <span class="finch-badge-gold">DATABASE OFFLINE</span>
+                <div class="finch-muted">
+                    <code>DATABASE_URL</code> is not active in this environment. Password reset requires a
+                    live database connection.
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
 
     reset_lookup = st.text_input("Registered Username or Business Email", key="fp_lookup")
@@ -122,7 +291,7 @@ if not st.session_state.authenticated and st.session_state.nav_state == "forgot_
     with col_save:
         if st.button("💾 Save New Password", type="primary", use_container_width=True):
             if not reset_lookup.strip() or not new_pw or not confirm_pw:
-                st.error("Please fill in your username/email and both new password fields.")
+                st.error("Please fill in your username/email and both password fields.")
             elif len(new_pw) < 6:
                 st.error("Choose a new password with at least 6 characters.")
             elif new_pw != confirm_pw:
@@ -145,13 +314,32 @@ if not st.session_state.authenticated and st.session_state.nav_state == "forgot_
 if not st.session_state.authenticated:
     show_finch_intro(mode="banner")
 
-    st.markdown("## 🦅 Welcome to FINCH")
-    st.markdown("### Secure Executive Spreadsheet Analyzer & Fractional CFO Suite")
+    st.markdown(
+        f"""
+        <div class="finch-card">
+            <span class="finch-badge-teal">EXECUTIVE FINANCIAL SUITE</span>
+            <h2 style="margin:0.2rem 0 0.3rem 0;">Welcome to <span class="finch-gold-text">FINCH</span></h2>
+            <div class="finch-muted">
+                Spreadsheet diagnostics, fractional CFO advisory, scenario modeling, and executive
+                slide decks in one focused workspace.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     if not db_connected:
-        st.warning(
-            "Database connection (`DATABASE_URL`) is not active in this environment yet. "
-            "Sign-in, registration, and password reset require a live Neon PostgreSQL connection."
+        st.markdown(
+            f"""
+            <div class="finch-card-gold">
+                <span class="finch-badge-gold">DATABASE OFFLINE</span>
+                <div class="finch-muted">
+                    <code>DATABASE_URL</code> is not active in this environment. Sign-in, registration,
+                    and password reset require a live database connection.
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
 
     tab_login, tab_signup = st.tabs(["🔑 Sign In", "📝 Create Account & Choose Tier"])
@@ -208,7 +396,6 @@ if not st.session_state.authenticated:
             elif "@" not in new_email:
                 st.error("Please enter a valid email address.")
             else:
-                # Always start new accounts on 'free' until payment is verified or admin assigns a tier
                 assigned_tier = selected_tier if (new_email.strip().lower() == MASTER_ADMIN_EMAIL.lower()) else "free"
                 success = create_user(new_user, new_email, new_pass, tier=assigned_tier)
                 if success:
@@ -222,6 +409,7 @@ if not st.session_state.authenticated:
                 else:
                     st.error("Registration failed. Username or email may already be taken, or the database is unreachable.")
 
+    st.markdown("<br>", unsafe_allow_html=True)
     if st.button("⬅️ Back to Welcome Splash"):
         st.session_state.nav_state = "splash"
         st.rerun()
@@ -235,32 +423,44 @@ is_master_admin = (user_email.lower() == MASTER_ADMIN_EMAIL.lower())
 
 # Sidebar Workspace Controls
 with st.sidebar:
-    st.markdown("### 🦅 FINCH Workspace")
-    st.write(f"**User:** {st.session_state.username}")
-    st.write(f"**Email:** {user_email}")
+    st.markdown(f"### <span class='finch-gold-text'>FINCH</span> Workspace", unsafe_allow_html=True)
+    st.markdown(
+        f"""
+        <div class="finch-card">
+            <div style="color:{FINCH_WHITE}; font-weight:700;">{st.session_state.username}</div>
+            <div class="finch-muted" style="font-size:0.85rem; margin-bottom:0.5rem;">{user_email}</div>
+            <span class="finch-badge-gold">{"MASTER ADMIN" if is_master_admin else user_tier.upper() + " TIER"}</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    if is_master_admin:
-        st.markdown("⭐ **Status:** Master Admin (`Full Access`)")
-    else:
-        st.markdown(f"⭐ **Tier:** `{user_tier.upper()}`")
-        if user_tier == "free":
-            st.info("💡 Free tier: **5 analyses per day**.")
-            col_p, col_e = st.columns(2)
-            with col_p:
-                if st.button("Upgrade to Pro", use_container_width=True):
-                    st.session_state.upgrade_prompt_tier = "pro"
-            with col_e:
-                if st.button("Upgrade to Enterprise", use_container_width=True):
-                    st.session_state.upgrade_prompt_tier = "enterprise"
+    if not is_master_admin and user_tier == "free":
+        st.markdown(
+            f"""
+            <div class="finch-card">
+                <div style="color:{FINCH_TEAL}; font-weight:700; margin-bottom:0.25rem;">Free Tier Allowance</div>
+                <div class="finch-muted" style="font-size:0.85rem;">Includes <strong>5 analyses per day</strong>.</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        col_p, col_e = st.columns(2)
+        with col_p:
+            if st.button("Upgrade to Pro", use_container_width=True):
+                st.session_state.upgrade_prompt_tier = "pro"
+        with col_e:
+            if st.button("Upgrade to Enterprise", use_container_width=True):
+                st.session_state.upgrade_prompt_tier = "enterprise"
 
-            if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
-                render_payment_required_prompt(
-                    st.session_state.upgrade_prompt_tier,
-                    user_email,
-                    is_master_admin,
-                )
+        if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
+            render_payment_required_prompt(
+                st.session_state.upgrade_prompt_tier,
+                user_email,
+                is_master_admin,
+            )
 
-    if st.button("🔒 Sign Out"):
+    if st.button("🔒 Sign Out", use_container_width=True):
         st.session_state.authenticated = False
         st.session_state.username = ""
         st.session_state.user_email = ""
@@ -273,11 +473,38 @@ with st.sidebar:
     uploaded_file = st.file_uploader("Upload CSV or Excel file", type=["csv", "xlsx", "xls"])
 
 # Main Dashboard View
-st.title("🦅 FINCH | Executive Financial Intelligence Suite")
-st.markdown("### Automated Fractional CFO Advisory & Spreadsheet Diagnostics")
+st.markdown(
+    f"""
+    <div class="finch-card">
+        <span class="finch-badge-teal">FRACTIONAL CFO WORKSPACE</span>
+        <h1 style="margin:0.15rem 0 0.3rem 0; font-size:1.85rem;">
+            <span class="finch-gold-text">FINCH</span> Executive Financial Intelligence
+        </h1>
+        <div class="finch-muted">
+            Clean spreadsheets, review core margins, simulate revenue and cost shifts, export executive
+            slides, and track past audits.
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 if not uploaded_file:
-    st.info("👋 Welcome back! Please upload a financial spreadsheet (.csv or .xlsx) in the sidebar to begin your executive audit.")
+    st.markdown(
+        f"""
+        <div class="finch-card">
+            <span class="finch-badge-gold">READY FOR UPLOAD</span>
+            <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1.05rem; margin-bottom:0.25rem;">
+                Upload a Financial Spreadsheet to Begin
+            </div>
+            <div class="finch-muted">
+                Use the file uploader in the sidebar to load a <code>.csv</code> or <code>.xlsx</code> file
+                and generate your financial audit, scenario forecast, and presentation deck.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     st.stop()
 
 # Load and process data
@@ -315,14 +542,16 @@ with tab_audit:
     st.markdown("---")
 
     if st.button("🚀 Run AI CFO Advisory Audit", type="primary"):
-        # Check daily usage limit for free tier users (unless master admin)
         if not is_master_admin and user_tier == "free":
             allowed = check_and_increment_daily_usage(user_email, user_tier)
             if not allowed:
                 st.error("🔒 **Daily Free Limit Reached!**")
-                st.warning("You have exhausted your **5 free analyses** for today. Upgrade to **Pro (₦14,999/mo)** or **Enterprise (₦99,000/mo)** for unlimited uploads, or come back tomorrow for 5 fresh free uses!")
+                st.warning(
+                    "You have used all **5 free analyses** for today. Upgrade to **Pro (₦14,999/mo)** "
+                    "or **Enterprise (₦99,000/mo)** for unlimited uploads, or return tomorrow for 5 fresh uses."
+                )
 
-                with st.expander("⭐ Upgrade Your Account Now", expanded=True):
+                with st.expander("⭐ Upgrade Your Account", expanded=True):
                     st.write("Unlock unlimited executive insights, scenario modeling, and full PowerPoint deck generators.")
                     c1, c2 = st.columns(2)
                     with c1:
@@ -347,9 +576,16 @@ with tab_audit:
                 f"Net Profit: ₦{totals.get('net_profit', 0):,.2f}."
             )
             st.success("Audit complete!")
-            st.markdown(advisory_text)
+            st.markdown(
+                f"""
+                <div class="finch-card">
+                    <span class="finch-badge-teal">CFO SUMMARY</span>
+                    <div class="finch-muted">{advisory_text}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
-            # Save to history database
             save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, advisory_text)
 
 with tab_simulator:
@@ -400,8 +636,21 @@ with tab_deck:
                     mime="application/vnd.openxmlformats-officedocument.presentationml.presentation"
                 )
     else:
-        st.warning("🔒 **Executive PPTX Deck Generator is locked on the Free Tier.**")
-        st.info("Upgrade to **Pro (₦14,999/mo)** or **Enterprise (₦99,000/mo)** to unlock full 12-slide presentation deck generation.")
+        st.markdown(
+            f"""
+            <div class="finch-card-gold">
+                <span class="finch-badge-gold">PRO & ENTERPRISE FEATURE</span>
+                <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.25rem;">
+                    Executive PPTX Deck Generator Is Locked on the Free Tier
+                </div>
+                <div class="finch-muted">
+                    Upgrade to <strong>Pro (₦14,999/mo)</strong> or <strong>Enterprise (₦99,000/mo)</strong> to
+                    unlock 12-slide board presentation exports.
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
         c_pro, c_ent = st.columns(2)
         with c_pro:
             if st.button("Upgrade to Pro (₦14,999/mo)", use_container_width=True):
