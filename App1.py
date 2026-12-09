@@ -30,6 +30,43 @@ db_connected = init_db()
 
 # Master Admin Configuration
 MASTER_ADMIN_EMAIL = "oebube025@gmail.com"
+PAYMENT_GATEWAY_ENABLED = False  # Set to True once Flutterwave checkout + webhook verification is wired
+
+PLAN_PRICING = {
+    "pro": "₦14,999 / mo",
+    "enterprise": "₦99,000 / mo",
+}
+
+
+def render_payment_required_prompt(target_tier: str, user_email: str, is_master_admin: bool):
+    """
+    Blocks self-upgrades for non-admin users until payment verification is active,
+    and shows a clear payment prompt when Pro or Enterprise is selected.
+    """
+    clean_tier = (target_tier or "pro").strip().lower()
+    price_label = PLAN_PRICING.get(clean_tier, "Custom")
+
+    if is_master_admin:
+        if PAYMENT_GATEWAY_ENABLED:
+            st.info(f"Admin override active: you can assign **{clean_tier.upper()}** directly.")
+        else:
+            st.warning(
+                f"Flutterwave payment gateway is currently disabled for regular users. "
+                f"As Master Admin, you can still set **{clean_tier.upper()}** directly for testing."
+            )
+        if st.button(f"🛠️ Admin Set Tier to {clean_tier.upper()}", key=f"admin_set_{clean_tier}_{user_email}"):
+            update_user_tier(user_email, clean_tier)
+            st.success(f"Account tier updated to {clean_tier.upper()}. Refreshing...")
+            st.rerun()
+        return
+
+    st.error(f"💳 **Payment Required to Upgrade to {clean_tier.upper()} ({price_label})**")
+    st.warning(
+        f"To upgrade to **{clean_tier.upper()} ({price_label})**, payment must be completed and verified. "
+        "Flutterwave payment checkout has not been connected yet, so automatic upgrades are paused "
+        "for all non-admin accounts until the payment gateway is enabled."
+    )
+
 
 # Initialize Session State Machine
 if "nav_state" not in st.session_state:
@@ -40,6 +77,8 @@ if "username" not in st.session_state:
     st.session_state.username = ""
 if "user_email" not in st.session_state:
     st.session_state.user_email = ""
+if "upgrade_prompt_tier" not in st.session_state:
+    st.session_state.upgrade_prompt_tier = None
 
 # --- 1. Cinematic Splash Screen State ---
 if st.session_state.nav_state == "splash":
@@ -83,7 +122,7 @@ if not st.session_state.authenticated and st.session_state.nav_state == "forgot_
     with col_save:
         if st.button("💾 Save New Password", type="primary", use_container_width=True):
             if not reset_lookup.strip() or not new_pw or not confirm_pw:
-                st.error("Please fill in your username/email and both password fields.")
+                st.error("Please fill in your username/email and both new password fields.")
             elif len(new_pw) < 6:
                 st.error("Choose a new password with at least 6 characters.")
             elif new_pw != confirm_pw:
@@ -134,6 +173,7 @@ if not st.session_state.authenticated:
                         st.session_state.username = verified_user
                         st.session_state.user_email = get_user_email(verified_user)
                         st.session_state.nav_state = "app"
+                        st.session_state.upgrade_prompt_tier = None
                         st.success(f"Welcome back, {verified_user}!")
                         st.rerun()
                     else:
@@ -168,9 +208,17 @@ if not st.session_state.authenticated:
             elif "@" not in new_email:
                 st.error("Please enter a valid email address.")
             else:
-                success = create_user(new_user, new_email, new_pass, tier=selected_tier)
+                # Always start new accounts on 'free' until payment is verified or admin assigns a tier
+                assigned_tier = selected_tier if (new_email.strip().lower() == MASTER_ADMIN_EMAIL.lower()) else "free"
+                success = create_user(new_user, new_email, new_pass, tier=assigned_tier)
                 if success:
-                    st.success("Account created successfully! You can now sign in using the 'Sign In' tab.")
+                    if selected_tier in ["pro", "enterprise"] and assigned_tier == "free":
+                        st.success(
+                            "Account created on the **Free Tier**! "
+                            f"Upgrading to **{selected_tier.upper()}** requires payment once Flutterwave is connected."
+                        )
+                    else:
+                        st.success("Account created successfully! You can now sign in using the 'Sign In' tab.")
                 else:
                     st.error("Registration failed. Username or email may already be taken, or the database is unreachable.")
 
@@ -197,15 +245,26 @@ with st.sidebar:
         st.markdown(f"⭐ **Tier:** `{user_tier.upper()}`")
         if user_tier == "free":
             st.info("💡 Free tier: **5 analyses per day**.")
-            if st.button("Upgrade to Pro (₦14,999/mo)"):
-                update_user_tier(user_email, "pro")
-                st.success("Upgraded to Pro! Refreshing...")
-                st.rerun()
+            col_p, col_e = st.columns(2)
+            with col_p:
+                if st.button("Upgrade to Pro", use_container_width=True):
+                    st.session_state.upgrade_prompt_tier = "pro"
+            with col_e:
+                if st.button("Upgrade to Enterprise", use_container_width=True):
+                    st.session_state.upgrade_prompt_tier = "enterprise"
+
+            if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
+                render_payment_required_prompt(
+                    st.session_state.upgrade_prompt_tier,
+                    user_email,
+                    is_master_admin,
+                )
 
     if st.button("🔒 Sign Out"):
         st.session_state.authenticated = False
         st.session_state.username = ""
         st.session_state.user_email = ""
+        st.session_state.upgrade_prompt_tier = None
         st.session_state.nav_state = "splash"
         st.rerun()
 
@@ -261,14 +320,24 @@ with tab_audit:
             allowed = check_and_increment_daily_usage(user_email, user_tier)
             if not allowed:
                 st.error("🔒 **Daily Free Limit Reached!**")
-                st.warning("You have exhausted your **5 free analyses** for today. Upgrade to the **Pro Tier (₦14,999/mo)** for unlimited uploads, or come back tomorrow for 5 fresh free uses!")
+                st.warning("You have exhausted your **5 free analyses** for today. Upgrade to **Pro (₦14,999/mo)** or **Enterprise (₦99,000/mo)** for unlimited uploads, or come back tomorrow for 5 fresh free uses!")
 
                 with st.expander("⭐ Upgrade Your Account Now", expanded=True):
                     st.write("Unlock unlimited executive insights, scenario modeling, and full PowerPoint deck generators.")
-                    if st.button("Confirm Pro Upgrade (₦14,999/mo)"):
-                        update_user_tier(user_email, "pro")
-                        st.success("🎉 Upgrade successful! Refresh the page to enjoy unlimited access.")
-                        st.rerun()
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        if st.button("Select Pro (₦14,999/mo)", use_container_width=True):
+                            st.session_state.upgrade_prompt_tier = "pro"
+                    with c2:
+                        if st.button("Select Enterprise (₦99,000/mo)", use_container_width=True):
+                            st.session_state.upgrade_prompt_tier = "enterprise"
+
+                    if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
+                        render_payment_required_prompt(
+                            st.session_state.upgrade_prompt_tier,
+                            user_email,
+                            is_master_admin,
+                        )
                 st.stop()
 
         with st.spinner("Analyzing spreadsheet data and generating fractional CFO brief..."):
@@ -333,10 +402,20 @@ with tab_deck:
     else:
         st.warning("🔒 **Executive PPTX Deck Generator is locked on the Free Tier.**")
         st.info("Upgrade to **Pro (₦14,999/mo)** or **Enterprise (₦99,000/mo)** to unlock full 12-slide presentation deck generation.")
-        if st.button("Upgrade to Pro Now"):
-            update_user_tier(user_email, "pro")
-            st.success("Upgrade complete! Refreshing...")
-            st.rerun()
+        c_pro, c_ent = st.columns(2)
+        with c_pro:
+            if st.button("Upgrade to Pro (₦14,999/mo)", use_container_width=True):
+                st.session_state.upgrade_prompt_tier = "pro"
+        with c_ent:
+            if st.button("Upgrade to Enterprise (₦99,000/mo)", use_container_width=True):
+                st.session_state.upgrade_prompt_tier = "enterprise"
+
+        if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
+            render_payment_required_prompt(
+                st.session_state.upgrade_prompt_tier,
+                user_email,
+                is_master_admin,
+            )
 
 with tab_history:
     st.header("Past Audit History")
