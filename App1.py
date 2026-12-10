@@ -13,6 +13,7 @@ import streamlit as st
 from analysis import clean_data, detect_outliers, extract_kpis, generate_health_score
 from charts_builder import (
     make_live_category_figure,
+    make_live_overview_figure,
     make_live_trend_figure,
     make_live_what_if_figure,
 )
@@ -61,7 +62,7 @@ def get_config_value(key: str, default: str = "") -> str:
     return default
 
 
-def apply_finch_theme():
+def apply_finch_theme() -> None:
     """Applies #0B0F19 canvas and claymorphic card styling within FINCH's palette."""
     st.markdown(
         f"""
@@ -208,14 +209,14 @@ def apply_finch_theme():
     )
 
 
-def render_intro_block(mode: str):
+def render_intro_block(mode: str) -> None:
     """Renders show_finch_intro inside a container locked to #0B0F19."""
     st.markdown('<div class="finch-intro-seamless">', unsafe_allow_html=True)
     show_finch_intro(mode=mode, bg=FINCH_BG)
     st.markdown("</div>", unsafe_allow_html=True)
 
 
-def render_friendly_error(badge_label: str, headline: str, description: str):
+def render_friendly_error(badge_label: str, headline: str, description: str) -> None:
     """Displays a clean, non-technical error card without raw HTTP status codes."""
     st.markdown(
         f"""
@@ -290,8 +291,8 @@ def extract_live_chart_series(cleaned_df: pd.DataFrame) -> Dict[str, Any]:
     }
 
 
-def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict):
-    """Renders live, interactive charts for the CFO audit brief using charts_builder."""
+def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict) -> None:
+    """Renders live, claymorphic charts for the CFO audit brief using charts_builder."""
     series = extract_live_chart_series(cleaned_df)
     cat_df: pd.DataFrame = series["cat_df"]
     trend_df: pd.DataFrame = series["trend_df"]
@@ -303,7 +304,7 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict):
     st.markdown("### 📉 Live Audit Charts (Plain-English View)")
     st.caption(
         "These live charts update automatically as your dataset changes. "
-        "Money Coming In = revenue/sales • Total Spending = costs/expenses • Money Kept = net profit left over."
+        "Money Coming In = revenue/sales • Money Kept = net profit • Total Spending = costs/expenses."
     )
 
     c_left, c_right = st.columns(2)
@@ -317,13 +318,17 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict):
         else:
             st.info(
                 "No category column was detected in this file. "
-                "Showing overall Money Coming In, Total Spending, and Money Kept instead."
+                "Showing overall Money Coming In, Money Kept, and Total Spending instead."
             )
-            overview_df = pd.DataFrame(
-                {"Amount (₦)": [rev, costs, profit]},
-                index=["Money Coming In", "Total Spending", "Money Kept"],
-            )
-            st.bar_chart(overview_df, height=260)
+            fig_ov = make_live_overview_figure(rev, costs, profit, currency="₦")
+            if fig_ov is not None:
+                st.plotly_chart(fig_ov, use_container_width=True)
+            else:
+                overview_df = pd.DataFrame(
+                    {"Amount (₦)": [rev, profit, costs]},
+                    index=["Money Coming In", "Money Kept", "Total Spending"],
+                )
+                st.bar_chart(overview_df, height=260)
 
     with c_right:
         st.markdown("**How Money Moves Month by Month**")
@@ -338,8 +343,8 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict):
             )
 
 
-def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_adj: int):
-    """Renders a live interactive chart comparing Current Numbers vs. What-If Scenario."""
+def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_adj: int) -> None:
+    """Renders a live claymorphic chart comparing Current Numbers vs. What-If Scenario."""
     base_rev = float(totals.get("total_revenue", 0.0) or 0.0)
     base_cost = float(totals.get("total_costs", 0.0) or 0.0)
     base_profit = float(totals.get("net_profit", 0.0) or 0.0)
@@ -482,7 +487,7 @@ def request_ai_cfo_advisory(
         )
 
 
-def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_text: str):
+def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_text: str) -> None:
     """Renders structured CFO advisory cards cleanly in plain English."""
     if not structured:
         st.markdown(
@@ -606,7 +611,7 @@ def resolve_user_tier_from_db(db_email: str, payment_verified: bool = False) -> 
     return stored_tier if stored_tier in ("free", "pro", "enterprise") else "free"
 
 
-def render_payment_required_prompt(target_tier: str, user_email: str, is_master_admin: bool):
+def render_payment_required_prompt(target_tier: str, user_email: str, is_master_admin: bool) -> None:
     clean_tier = (target_tier or "pro").strip().lower()
     price_label = PLAN_PRICING.get(clean_tier, "Custom")
     if is_master_admin:

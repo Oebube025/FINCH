@@ -1,8 +1,9 @@
 """
 charts_builder.py - Claymorphic chart module for FINCH (#0B0F19 / #111827 / #0CA69F / #ECA953 / #EBFFFF).
 Provides:
-- Live/interactive Plotly charts for Streamlit UI (App1.py) when Plotly is available (with graceful fallback).
-- Static claymorphic Matplotlib PNG charts for PowerPoint slide generation (deck_builder.py).
+- Live/interactive Plotly figures for Streamlit UI (App1.py), including category, trend,
+  what-if comparison, and no-category overview charts.
+- Static claymorphic Matplotlib PNG exports for PowerPoint slide generation (deck_builder.py).
 """
 from io import BytesIO
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,7 +30,7 @@ GRID_HEX = "#1E2D40"
 SHADOW_HEX = "#060911"
 
 
-def _apply_clay_canvas():
+def _apply_clay_canvas() -> None:
     plt.rcParams["font.family"] = "DejaVu Sans"
     plt.rcParams["figure.facecolor"] = BG_HEX
     plt.rcParams["axes.facecolor"] = SURFACE_HEX
@@ -39,7 +40,7 @@ def _apply_clay_canvas():
     plt.rcParams["ytick.color"] = MUTED_HEX
 
 
-def _style_clay_axes(ax, title: str, xlabel: str = "", ylabel: str = ""):
+def _style_clay_axes(ax, title: str, xlabel: str = "", ylabel: str = "") -> None:
     ax.set_facecolor(SURFACE_HEX)
     for spine in ax.spines.values():
         spine.set_visible(False)
@@ -51,8 +52,16 @@ def _style_clay_axes(ax, title: str, xlabel: str = "", ylabel: str = ""):
     ax.tick_params(colors=TEXT_HEX, labelsize=9.5)
 
 
-def _draw_clay_bar(ax, x: float, y: float, w: float, h: float, color_hex: str, radius: float = 0.08):
-    """Draws a rounded claymorphic bar with soft drop shadow, inner depth shade, and top highlight."""
+def _draw_clay_bar(
+    ax,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    color_hex: str,
+    radius: float = 0.08,
+) -> None:
+    """Draws a rounded claymorphic bar with offset drop shadow, bottom shade, and top rim highlight."""
     if abs(w) < 1e-9 or abs(h) < 1e-9:
         return
     bx = x if w >= 0 else x + w
@@ -61,14 +70,15 @@ def _draw_clay_bar(ax, x: float, y: float, w: float, h: float, color_hex: str, r
     bh = abs(h)
 
     shadow = patches.FancyBboxPatch(
-        (bx + bw * 0.015, by - bh * 0.05),
+        (bx + bw * 0.03, by - bh * 0.015),
         bw,
         bh,
         boxstyle=f"round,pad=0,rounding_size={radius}",
         facecolor=SHADOW_HEX,
         edgecolor="none",
-        alpha=0.65,
+        alpha=0.70,
         zorder=2,
+        clip_on=True,
     )
     ax.add_patch(shadow)
 
@@ -81,37 +91,40 @@ def _draw_clay_bar(ax, x: float, y: float, w: float, h: float, color_hex: str, r
         edgecolor="none",
         alpha=0.96,
         zorder=3,
+        clip_on=True,
     )
     ax.add_patch(body)
 
     shade = patches.FancyBboxPatch(
         (bx + bw * 0.03, by),
         bw * 0.94,
-        max(bh * 0.20, 0.01),
+        max(bh * 0.16, 0.01),
         boxstyle=f"round,pad=0,rounding_size={radius * 0.6}",
         facecolor=SHADOW_HEX,
         edgecolor="none",
         alpha=0.25,
         zorder=4,
+        clip_on=True,
     )
     ax.add_patch(shade)
 
     rim = patches.FancyBboxPatch(
-        (bx + bw * 0.03, by + bh * 0.74),
-        bw * 0.92,
-        max(bh * 0.20, 0.01),
+        (bx + bw * 0.03, by + bh * 0.80),
+        bw * 0.94,
+        max(bh * 0.16, 0.01),
         boxstyle=f"round,pad=0,rounding_size={radius * 0.6}",
         facecolor=TEXT_HEX,
         edgecolor="none",
-        alpha=0.26,
+        alpha=0.28,
         zorder=5,
+        clip_on=True,
     )
     ax.add_patch(rim)
 
 
 def _to_png(fig) -> bytes:
     buf = BytesIO()
-    fig.tight_layout(pad=1.6)
+    fig.tight_layout(pad=1.5)
     fig.savefig(buf, format="png", dpi=150, facecolor=BG_HEX, edgecolor="none")
     plt.close(fig)
     buf.seek(0)
@@ -160,9 +173,14 @@ def build_clay_category_chart(rev_by_cat: Dict[str, Any], currency: str = "₦")
     if not items:
         _style_clay_axes(ax, "Money Coming In by Category")
         ax.text(
-            0.5, 0.5,
+            0.5,
+            0.5,
             "No category column detected in this file.",
-            ha="center", va="center", color=MUTED_HEX, fontsize=11, transform=ax.transAxes,
+            ha="center",
+            va="center",
+            color=MUTED_HEX,
+            fontsize=11,
+            transform=ax.transAxes,
         )
         ax.set_xticks([])
         ax.set_yticks([])
@@ -185,12 +203,17 @@ def build_clay_category_chart(rev_by_cat: Dict[str, Any], currency: str = "₦")
     bar_h = 0.50
     for idx, (raw_v, sv) in enumerate(zip(vals, scaled)):
         c_hex = GOLD_HEX if idx == len(scaled) - 1 else TEAL_HEX
-        _draw_clay_bar(ax, 0.0, idx - bar_h / 2, sv, bar_h, c_hex, radius=0.10)
+        _draw_clay_bar(ax, 0.0, idx - bar_h / 2, sv, bar_h, c_hex, radius=0.08)
         ax.text(
             sv + max(scaled) * 0.02,
             idx,
             f"{currency}{raw_v:,.0f}",
-            va="center", ha="left", color=TEXT_HEX, fontsize=9.5, fontweight="bold", zorder=6,
+            va="center",
+            ha="left",
+            color=TEXT_HEX,
+            fontsize=9.5,
+            fontweight="bold",
+            zorder=6,
         )
 
     return _to_png(fig)
@@ -206,9 +229,14 @@ def build_clay_trend_chart(trend_points: List[Dict[str, Any]], currency: str = "
     if len(clean) < 2:
         _style_clay_axes(ax, "Money Coming In Over Time")
         ax.text(
-            0.5, 0.5,
+            0.5,
+            0.5,
             "Add a date or month column with at least 2 periods to view trends.",
-            ha="center", va="center", color=MUTED_HEX, fontsize=11, transform=ax.transAxes,
+            ha="center",
+            va="center",
+            color=MUTED_HEX,
+            fontsize=11,
+            transform=ax.transAxes,
         )
         ax.set_xticks([])
         ax.set_yticks([])
@@ -229,8 +257,16 @@ def build_clay_trend_chart(trend_points: List[Dict[str, Any]], currency: str = "
 
     ax.fill_between(x, scaled, color=TEAL_HEX, alpha=0.16, zorder=2)
     ax.plot(
-        x, scaled, color=TEAL_HEX, linewidth=3.0, marker="o", markersize=7.5,
-        markerfacecolor=GOLD_HEX, markeredgecolor=TEXT_HEX, markeredgewidth=1.3, zorder=4,
+        x,
+        scaled,
+        color=TEAL_HEX,
+        linewidth=3.0,
+        marker="o",
+        markersize=7.5,
+        markerfacecolor=GOLD_HEX,
+        markeredgecolor=TEXT_HEX,
+        markeredgewidth=1.3,
+        zorder=4,
     )
 
     return _to_png(fig)
@@ -273,18 +309,32 @@ def build_clay_what_if_chart(
     ax.grid(axis="y", linestyle="--", linewidth=0.8, color=GRID_HEX, alpha=0.85, zorder=1)
 
     for i, (bv, sv) in enumerate(zip(b_scaled, s_scaled)):
-        _draw_clay_bar(ax, i - w - 0.03, 0.0, w, bv, TEAL_HEX, radius=0.08)
-        _draw_clay_bar(ax, i + 0.03, 0.0, w, sv, GOLD_HEX, radius=0.08)
+        _draw_clay_bar(ax, i - w - 0.03, 0.0, w, bv, TEAL_HEX, radius=0.06)
+        _draw_clay_bar(ax, i + 0.03, 0.0, w, sv, GOLD_HEX, radius=0.06)
 
         b_offset = max(top_lim * 0.02, 0.05) if bv >= 0 else -max(abs(bot_lim) * 0.02, 0.05)
         s_offset = max(top_lim * 0.02, 0.05) if sv >= 0 else -max(abs(bot_lim) * 0.02, 0.05)
         ax.text(
-            i - w / 2 - 0.03, bv + b_offset, f"{currency}{bv:.1f}{unit}",
-            ha="center", va="bottom" if bv >= 0 else "top", fontsize=8.8, color=TEXT_HEX, fontweight="bold", zorder=6,
+            i - w / 2 - 0.03,
+            bv + b_offset,
+            f"{currency}{bv:.1f}{unit}",
+            ha="center",
+            va="bottom" if bv >= 0 else "top",
+            fontsize=8.8,
+            color=TEXT_HEX,
+            fontweight="bold",
+            zorder=6,
         )
         ax.text(
-            i + w / 2 + 0.03, sv + s_offset, f"{currency}{sv:.1f}{unit}",
-            ha="center", va="bottom" if sv >= 0 else "top", fontsize=8.8, color=TEXT_HEX, fontweight="bold", zorder=6,
+            i + w / 2 + 0.03,
+            sv + s_offset,
+            f"{currency}{sv:.1f}{unit}",
+            ha="center",
+            va="bottom" if sv >= 0 else "top",
+            fontsize=8.8,
+            color=TEXT_HEX,
+            fontweight="bold",
+            zorder=6,
         )
 
     p1 = patches.Patch(facecolor=TEAL_HEX, label="Current File")
@@ -298,8 +348,47 @@ def build_clay_what_if_chart(
 
 # --- Live / Interactive Clay-Styled Charts for Streamlit UI (App1.py) ---
 
+def make_live_overview_figure(
+    revenue: float,
+    costs: float,
+    net_profit: float,
+    currency: str = "₦",
+) -> Optional[Any]:
+    """Returns a live interactive Plotly overview chart in FINCH's claymorphic palette."""
+    if not HAS_PLOTLY:
+        return None
+
+    labels = ["Money Coming In", "Money Kept", "Total Spending"]
+    vals = [float(revenue or 0.0), float(net_profit or 0.0), float(costs or 0.0)]
+    colors = [TEAL_HEX, GOLD_HEX, TEAL_HEX]
+
+    fig = go.Figure(
+        go.Bar(
+            x=labels,
+            y=vals,
+            marker=dict(
+                color=colors,
+                line=dict(color=TEXT_HEX, width=1.2),
+            ),
+            text=[f"{currency}{v:,.0f}" for v in vals],
+            textposition="outside",
+            hovertemplate=f"<b>%{{x}}</b>: {currency}%{{y:,.2f}}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        paper_bgcolor=BG_HEX,
+        plot_bgcolor=SURFACE_HEX,
+        font=dict(color=TEXT_HEX, family="DejaVu Sans"),
+        margin=dict(l=16, r=20, t=30, b=24),
+        height=310,
+        xaxis=dict(gridcolor=GRID_HEX, zerolinecolor=GRID_HEX),
+        yaxis=dict(gridcolor=GRID_HEX, zerolinecolor=GRID_HEX, title=f"Amount ({currency})"),
+    )
+    return fig
+
+
 def make_live_category_figure(rev_by_cat: Dict[str, Any], currency: str = "₦") -> Optional[Any]:
-    """Returns an interactive Plotly figure for live rendering in Streamlit."""
+    """Returns an interactive Plotly category figure for live rendering in Streamlit."""
     if not HAS_PLOTLY:
         return None
     items = _normalize_categories(rev_by_cat, limit=7)
@@ -316,7 +405,7 @@ def make_live_category_figure(rev_by_cat: Dict[str, Any], currency: str = "₦")
             orientation="h",
             marker=dict(
                 color=colors,
-                line=dict(color=TEXT_HEX, width=1),
+                line=dict(color=TEXT_HEX, width=1.2),
             ),
             text=[f"{currency}{v:,.0f}" for v in vals],
             textposition="outside",
@@ -392,7 +481,7 @@ def make_live_what_if_figure(
                 name="Current File",
                 x=cats,
                 y=b_vals,
-                marker=dict(color=TEAL_HEX, line=dict(color=TEXT_HEX, width=1)),
+                marker=dict(color=TEAL_HEX, line=dict(color=TEXT_HEX, width=1.2)),
                 text=[f"{currency}{v:,.0f}" for v in b_vals],
                 textposition="outside",
                 hovertemplate=f"<b>%{{x}}</b> (Current): {currency}%{{y:,.2f}}<extra></extra>",
@@ -401,7 +490,7 @@ def make_live_what_if_figure(
                 name=scenario_label,
                 x=cats,
                 y=s_vals,
-                marker=dict(color=GOLD_HEX, line=dict(color=TEXT_HEX, width=1)),
+                marker=dict(color=GOLD_HEX, line=dict(color=TEXT_HEX, width=1.2)),
                 text=[f"{currency}{v:,.0f}" for v in s_vals],
                 textposition="outside",
                 hovertemplate=f"<b>%{{x}}</b> (What-If): {currency}%{{y:,.2f}}<extra></extra>",
