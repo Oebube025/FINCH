@@ -1,6 +1,7 @@
 """
 App1.py - FINCH Spreadsheet Analyzer & Executive CFO Suite (Full Cinematic Splash & Phase 4 Backend)
 """
+import json
 import os
 import requests
 import streamlit as st
@@ -32,6 +33,19 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+
+def get_config_value(key: str, default: str = "") -> str:
+    """Reads configuration from environment variables first, then Streamlit secrets."""
+    val = os.getenv(key)
+    if val and str(val).strip():
+        return str(val).strip()
+    try:
+        if key in st.secrets and str(st.secrets[key]).strip():
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return default
 
 
 def apply_finch_theme():
@@ -236,18 +250,55 @@ def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: f
     }
 
 
-def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios: list, currency: str = "₦") -> tuple[bool, str]:
-    """
-    Calls the FastAPI /api/ai-advisory endpoint and returns (success, message_or_advisory).
-    Never exposes raw HTTP error codes like 429 to the end user.
-    """
-    backend_url = (os.getenv("BACKEND_API_URL") or os.getenv("FASTAPI_BACKEND_URL") or "").strip().rstrip("/")
-    api_key = (os.getenv("BACKEND_SECRET_KEY") or "").strip()
+def _generate_direct_cohere_advisory(cohere_key: str, verified_stats: dict, saved_scenarios: list, currency: str) -> tuple[bool, str]:
+    """Direct Cohere fallback when FastAPI BACKEND_API_URL is not configured."""
+    try:
+        import cohere
+        model_name = get_config_value("COHERE_MODEL", "command-a-03-2025")
+        prompt = f"""You are an elite, no-nonsense fractional CFO and startup turnaround specialist with 20 years of experience.
+Analyze the verified financial statistics below and deliver concise, actionable advice grounded strictly in the provided numbers ({currency}).
 
-    if not backend_url or not api_key:
+Structure your response into these four clear markdown sections:
+- **Executive Health Score:** A direct 2-sentence summary of current financial standing.
+- **Top 3 Margin Leaks:** Identify specific categories or cost structures dragging down profitability.
+- **Immediate Cash-Flow Actions:** Give 2 concrete steps the owner can execute this week.
+- **What-If Scenario Critique:** Evaluate the simulation scenario or highlight key sensitivity risks.
+
+VERIFIED DATASET FACT SHEET:
+{json.dumps(verified_stats, indent=1, default=str)}
+
+SAVED WHAT-IF SCENARIOS:
+{json.dumps(saved_scenarios, indent=1) if saved_scenarios else "None provided."}
+"""
+        co = cohere.ClientV2(cohere_key)
+        resp = co.chat(model=model_name, messages=[{"role": "user", "content": prompt}], temperature=0.2)
+        text = (resp.message.content[0].text or "").strip()
+        if text:
+            return True, text
+        return False, "The AI CFO service returned an empty report. Please try again."
+    except Exception:
         return (
             False,
-            "The AI CFO advisory service is not connected yet. Please configure the backend URL and API key in your environment settings and try again."
+            "We could not generate the AI CFO advisory right now. Please check your AI service settings or try again shortly."
+        )
+
+
+def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios: list, currency: str = "₦") -> tuple[bool, str]:
+    """
+    Calls the FastAPI /api/ai-advisory endpoint first, with direct Cohere fallback
+    if BACKEND_API_URL is not set but COHERE_API_KEY is available.
+    Never exposes raw HTTP error codes like 429 to the end user.
+    """
+    backend_url = (get_config_value("BACKEND_API_URL") or get_config_value("FASTAPI_BACKEND_URL")).rstrip("/")
+    api_key = get_config_value("BACKEND_SECRET_KEY")
+    cohere_key = get_config_value("COHERE_API_KEY")
+
+    if not backend_url or not api_key:
+        if cohere_key:
+            return _generate_direct_cohere_advisory(cohere_key, verified_stats, saved_scenarios, currency)
+        return (
+            False,
+            "The AI CFO advisory service is not connected yet. Add BACKEND_API_URL and BACKEND_SECRET_KEY (or COHERE_API_KEY) in your app environment/secrets and try again."
         )
 
     endpoint = f"{backend_url}/api/ai-advisory"
@@ -290,9 +341,11 @@ def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios:
             "The AI CFO advisory took too long to respond. Please try again in a moment."
         )
     except requests.RequestException:
+        if cohere_key:
+            return _generate_direct_cohere_advisory(cohere_key, verified_stats, saved_scenarios, currency)
         return (
             False,
-            "Unable to reach the AI CFO advisory service right now. Please check your connection or try again shortly."
+            "Unable to reach the AI CFO advisory service right now. Please make sure your backend server is running and try again."
         )
     except Exception:
         return (
@@ -308,7 +361,7 @@ db_connected = init_db()
 
 # Master Admin Configuration
 MASTER_ADMIN_EMAIL = "oebube025@gmail.com"
-PAYMENT_GATEWAY_ENABLED = False  # Set to True once Flutterwave checkout + webhook verification is wired
+PAYMENT_GATEWAY_ENABLED = False  # Keep False until Flutterwave checkout + webhook payment verification is active
 
 PLAN_PRICING = {
     "pro": "₦14,999 / mo",
@@ -316,10 +369,32 @@ PLAN_PRICING = {
 }
 
 
+def is_admin_account(email: str) -> bool:
+    return (email or "").strip().lower() == MASTER_ADMIN_EMAIL.lower()
+
+
+def resolve_effective_tier(email: str) -> str:
+    """
+    Ensures the Master Admin account is always Enterprise (and synced in Neon),
+    while every non-admin account stays on Free until payment is verified.
+    """
+    clean_email = (email or "").strip().lower()
+    if is_admin_account(clean_email):
+        db_tier = (get_user_tier(clean_email) or "").strip().lower()
+        if db_tier != "enterprise":
+            update_user_tier(clean_email, "enterprise")
+        return "enterprise"
+
+    db_tier = (get_user_tier(clean_email) or "free").strip().lower()
+    if not PAYMENT_GATEWAY_ENABLED and db_tier != "free":
+        update_user_tier(clean_email, "free")
+        return "free"
+    return db_tier if db_tier in ["free", "pro", "enterprise"] else "free"
+
+
 def render_payment_required_prompt(target_tier: str, user_email: str, is_master_admin: bool):
     """
-    Blocks self-upgrades for non-admin users until payment verification is active,
-    and shows a clear payment prompt when Pro or Enterprise is selected.
+    Requires payment for every non-admin account before upgrading tiers.
     """
     clean_tier = (target_tier or "pro").strip().lower()
     price_label = PLAN_PRICING.get(clean_tier, "Custom")
@@ -328,19 +403,15 @@ def render_payment_required_prompt(target_tier: str, user_email: str, is_master_
         st.markdown(
             f"""
             <div class="finch-card-gold">
-                <span class="finch-badge-gold">MASTER ADMIN OVERRIDE</span>
+                <span class="finch-badge-gold">MASTER ADMIN • ENTERPRISE ACTIVE</span>
                 <div class="finch-muted">
-                    Flutterwave checkout is paused for regular accounts, but you can assign
-                    <strong style="color:{FINCH_GOLD};">{clean_tier.upper()}</strong> directly for testing.
+                    Your Master Admin account is automatically set to <strong style="color:{FINCH_GOLD};">ENTERPRISE</strong>
+                    with full access to all features.
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
-        if st.button(f"🛠️ Admin Set Tier to {clean_tier.upper()}", key=f"admin_set_{clean_tier}_{user_email}"):
-            update_user_tier(user_email, clean_tier)
-            st.success(f"Account tier updated to {clean_tier.upper()}. Refreshing...")
-            st.rerun()
         return
 
     st.markdown(
@@ -348,12 +419,11 @@ def render_payment_required_prompt(target_tier: str, user_email: str, is_master_
         <div class="finch-card-gold">
             <span class="finch-badge-gold">PAYMENT REQUIRED • {price_label}</span>
             <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.35rem;">
-                Upgrade to {clean_tier.upper()} Requires Payment
+                Payment Required to Upgrade to {clean_tier.upper()}
             </div>
             <div class="finch-muted">
-                To unlock <strong style="color:{FINCH_WHITE};">{clean_tier.upper()} ({price_label})</strong>, payment must
-                be completed and verified. Flutterwave checkout is not active yet, so automatic upgrades
-                remain locked for non-admin accounts until the payment gateway is connected.
+                All non-admin accounts must complete payment for <strong style="color:{FINCH_WHITE};">{clean_tier.upper()} ({price_label})</strong>
+                before tier upgrades are unlocked. Automatic tier upgrades remain locked until payment verification is completed.
             </div>
         </div>
         """,
@@ -363,7 +433,7 @@ def render_payment_required_prompt(target_tier: str, user_email: str, is_master_
 
 # Initialize Session State Machine
 if "nav_state" not in st.session_state:
-    st.session_state.nav_state = "splash"  # Options: "splash", "auth", "forgot_password", "app"
+    st.session_state.nav_state = "splash"
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 if "username" not in st.session_state:
@@ -486,9 +556,12 @@ if not st.session_state.authenticated:
                 else:
                     verified_user = verify_user(login_input, login_pass)
                     if verified_user:
+                        resolved_email = get_user_email(verified_user)
+                        if is_admin_account(resolved_email):
+                            update_user_tier(resolved_email, "enterprise")
                         st.session_state.authenticated = True
                         st.session_state.username = verified_user
-                        st.session_state.user_email = get_user_email(verified_user)
+                        st.session_state.user_email = resolved_email
                         st.session_state.nav_state = "app"
                         st.session_state.upgrade_prompt_tier = None
                         st.success(f"Welcome back, {verified_user}!")
@@ -512,12 +585,12 @@ if not st.session_state.authenticated:
             options=["free", "pro", "enterprise"],
             format_func=lambda x: {
                 "free": "Free Tier (₦0 / mo) - 5 analyses/day",
-                "pro": "Pro Tier (₦14,999 / mo) - Unlimited uploads & Full Deck Generator",
-                "enterprise": "Enterprise Tier (₦99,000 / mo) - Full Team & Multi-Tenant Access"
+                "pro": "Pro Tier (₦14,999 / mo) - Payment required to activate",
+                "enterprise": "Enterprise Tier (₦99,000 / mo) - Payment required to activate"
             }[x]
         )
 
-        st.caption("By registering, you agree to FINCH's terms of service and multi-tenant data privacy policies.")
+        st.caption("All new non-admin accounts start on the Free Tier until subscription payment is completed.")
 
         if st.button("Register Account", type="primary"):
             if not new_user or not new_email or not new_pass:
@@ -525,13 +598,13 @@ if not st.session_state.authenticated:
             elif "@" not in new_email:
                 st.error("Please enter a valid email address.")
             else:
-                assigned_tier = selected_tier if (new_email.strip().lower() == MASTER_ADMIN_EMAIL.lower()) else "free"
+                assigned_tier = "enterprise" if is_admin_account(new_email) else "free"
                 success = create_user(new_user, new_email, new_pass, tier=assigned_tier)
                 if success:
-                    if selected_tier in ["pro", "enterprise"] and assigned_tier == "free":
+                    if selected_tier in ["pro", "enterprise"] and not is_admin_account(new_email):
                         st.success(
                             "Account created on the **Free Tier**! "
-                            f"Upgrading to **{selected_tier.upper()}** requires payment once Flutterwave is connected."
+                            f"Upgrading to **{selected_tier.upper()}** requires payment before activation."
                         )
                     else:
                         st.success("Account created successfully! You can now sign in using the 'Sign In' tab.")
@@ -545,10 +618,10 @@ if not st.session_state.authenticated:
 
     st.stop()
 
-# --- 3. Authenticated Dashboard Experience (Original UI + Phase 4 Backend) ---
+# --- 3. Authenticated Dashboard Experience ---
 user_email = st.session_state.user_email
-user_tier = get_user_tier(user_email)
-is_master_admin = (user_email.lower() == MASTER_ADMIN_EMAIL.lower())
+is_master_admin = is_admin_account(user_email)
+user_tier = resolve_effective_tier(user_email)
 
 # Sidebar Workspace Controls
 with st.sidebar:
@@ -558,7 +631,7 @@ with st.sidebar:
         <div class="finch-card">
             <div style="color:{FINCH_WHITE}; font-weight:700;">{st.session_state.username}</div>
             <div class="finch-muted" style="font-size:0.85rem; margin-bottom:0.5rem;">{user_email}</div>
-            <span class="finch-badge-gold">{"MASTER ADMIN" if is_master_admin else user_tier.upper() + " TIER"}</span>
+            <span class="finch-badge-gold">{"MASTER ADMIN • ENTERPRISE" if is_master_admin else user_tier.upper() + " TIER"}</span>
         </div>
         """,
         unsafe_allow_html=True,
@@ -786,8 +859,8 @@ with tab_deck:
                     Executive PPTX Deck Generator Is Locked on the Free Tier
                 </div>
                 <div class="finch-muted">
-                    Upgrade to <strong>Pro (₦14,999/mo)</strong> or <strong>Enterprise (₦99,000/mo)</strong> to
-                    unlock 12-slide board presentation exports.
+                    Payment is required to upgrade to <strong>Pro (₦14,999/mo)</strong> or <strong>Enterprise (₦99,000/mo)</strong>
+                    and unlock 12-slide board presentation exports.
                 </div>
             </div>
             """,
