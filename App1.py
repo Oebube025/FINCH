@@ -1,7 +1,6 @@
 """
 App1.py - FINCH Spreadsheet Analyzer & Executive CFO Suite (Full Cinematic Splash & Phase 4 Backend)
 """
-import json
 import os
 import requests
 import streamlit as st
@@ -255,13 +254,17 @@ def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios:
     Calls the backend /api/ai-advisory endpoint and returns (success, message_or_advisory).
     Never exposes raw HTTP error codes like 429 to the end user.
     """
-    backend_url = (get_config_value("BACKEND_API_URL") or get_config_value("FASTAPI_BACKEND_URL")).rstrip("/")
+    backend_url = (
+        get_config_value("BACKEND_URL")
+        or get_config_value("BACKEND_API_URL")
+        or get_config_value("FASTAPI_BACKEND_URL")
+    ).rstrip("/")
     api_key = get_config_value("BACKEND_SECRET_KEY")
 
     if not backend_url or not api_key:
         return (
             False,
-            "The AI CFO backend service is not connected yet. Please configure BACKEND_API_URL and BACKEND_SECRET_KEY in your environment settings and try again."
+            "The AI CFO backend service is not connected yet. Please configure BACKEND_URL and BACKEND_SECRET_KEY in your environment settings and try again."
         )
 
     endpoint = f"{backend_url}/api/ai-advisory"

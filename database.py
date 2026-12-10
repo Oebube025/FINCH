@@ -9,6 +9,19 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 
 
+def _get_database_url() -> str:
+    val = os.getenv("DATABASE_URL")
+    if val and str(val).strip():
+        return str(val).strip()
+    try:
+        import streamlit as st
+        if "DATABASE_URL" in st.secrets and str(st.secrets["DATABASE_URL"]).strip():
+            return str(st.secrets["DATABASE_URL"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _hash_password(plain_password: str) -> str:
     pw_bytes = plain_password.encode("utf-8")[:72]
     hashed = bcrypt.hashpw(pw_bytes, bcrypt.gensalt(rounds=12))
@@ -32,7 +45,7 @@ class DatabaseManager:
         self._conn = None
 
     def get_connection(self):
-        url = os.getenv("DATABASE_URL")
+        url = _get_database_url()
         if not url:
             return None
         try:
