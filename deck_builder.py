@@ -1,464 +1,446 @@
 """
-deck_builder.py - FINCH Presentation Generator with Native Charts & Professional Formatting (12-Executive Slide CFO Deck)
-
+deck_builder.py - Grounded 12-Slide Executive CFO PowerPoint Generator for FINCH
 """
-import io
-from pptx import Presentation
-from pptx.util import Inches, Pt
-from pptx.dml.color import RGBColor
-from pptx.enum.text import PP_ALIGN
-from pptx.enum.shapes import MSO_SHAPE
-from pptx.chart.data import CategoryChartData
-from pptx.enum.chart import XL_CHART_TYPE
+from io import BytesIO
+from typing import Any, Dict, List, Optional
 
-def create_executive_deck(facts, currency="₦", filename="Dataset", scenarios=None):
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE
+from pptx.util import Inches, Pt
+
+# FINCH Palette (#0B0F19 background, teal, gold, crisp light text)
+BG_COLOR = RGBColor(11, 15, 25)
+CARD_COLOR = RGBColor(17, 24, 39)
+TEAL_COLOR = RGBColor(12, 166, 159)
+GOLD_COLOR = RGBColor(236, 169, 83)
+TEXT_COLOR = RGBColor(235, 255, 255)
+MUTED_COLOR = RGBColor(180, 196, 212)
+WARN_COLOR = RGBColor(245, 158, 11)
+BORDER_TEAL = RGBColor(24, 118, 116)
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        num = float(val)
+        return default if num != num else num
+    except (TypeError, ValueError):
+        return default
+
+
+def _fmt_money(val: Any, currency: str = "₦") -> str:
+    num = _safe_float(val, 0.0)
+    sign = "-" if num < 0 else ""
+    return f"{sign}{currency}{abs(num):,.2f}"
+
+
+def _normalize_facts(facts: Dict[str, Any], filename: str = "Dataset") -> Dict[str, Any]:
+    """Builds a single, consistent metric dictionary for all 12 slides."""
+    totals = facts.get("totals") or {}
+    meta = facts.get("metadata") or {}
+    kpis_in = facts.get("kpis") or {}
+
+    revenue = _safe_float(totals.get("total_revenue", kpis_in.get("total_revenue")), 0.0)
+    costs = _safe_float(totals.get("total_costs", kpis_in.get("total_costs")), 0.0)
+    cost_known = bool(totals.get("cost_known", costs > 0))
+
+    if totals.get("net_profit") is not None:
+        net_profit = round(_safe_float(totals.get("net_profit")), 2)
+    elif kpis_in.get("net_profit") is not None:
+        net_profit = round(_safe_float(kpis_in.get("net_profit")), 2)
+    else:
+        net_profit = round(revenue - costs, 2)
+
+    if totals.get("profit_margin") is not None and _safe_float(totals.get("profit_margin")) != 0.0:
+        net_margin_pct = round(_safe_float(totals.get("profit_margin")), 2)
+    elif revenue > 0:
+        net_margin_pct = round((net_profit / revenue) * 100.0, 2)
+    else:
+        net_margin_pct = 0.0
+
+    cost_to_rev_ratio = round(costs / revenue, 2) if revenue > 0 else 0.0
+    cost_pct_of_rev = round((costs / revenue) * 100.0, 2) if revenue > 0 else 0.0
+
+    monthly_deficit = round(max(0.0, costs - revenue), 2)
+    cash_raw = facts.get("cash_on_hand", kpis_in.get("cash_on_hand"))
+    cash_val: Optional[float] = _safe_float(cash_raw) if cash_raw is not None else None
+
+    if cash_val is not None and cash_val >= 0:
+        if monthly_deficit > 0:
+            runway_text = f"~{cash_val / monthly_deficit:.1f} months (at current deficit)"
+        else:
+            runway_text = "No cost-over-revenue deficit on current totals"
+    else:
+        runway_text = "Cash balance not provided (runway not calculated)"
+
+    rev_by_cat = facts.get("revenue_by_category") or {}
+    clean_cats: List[tuple[str, float]] = []
+    if isinstance(rev_by_cat, dict):
+        for k, v in rev_by_cat.items():
+            label = str(k).strip()
+            amount = round(_safe_float(v, 0.0), 2)
+            if label and amount != 0.0:
+                clean_cats.append((label, amount))
+    clean_cats.sort(key=lambda item: abs(item[1]), reverse=True)
+
+    trend_points_raw = (facts.get("trend") or {}).get("points") or []
+    clean_trend: List[tuple[str, float]] = []
+    if isinstance(trend_points_raw, list):
+        for pt in trend_points_raw:
+            if isinstance(pt, dict):
+                period = str(pt.get("period") or pt.get("label") or "").strip()
+                val = round(
+                    _safe_float(
+                        pt.get("value") if pt.get("value") is not None else pt.get("revenue"),
+                        0.0,
+                    ),
+                    2,
+                )
+                if period:
+                    clean_trend.append((period, val))
+
+    # Deterministic scenarios grounded in revenue and costs
+    scen_a_rev = round(revenue, 2)
+    scen_a_cost = round(costs * 0.60, 2)
+    scen_a_profit = round(scen_a_rev - scen_a_cost, 2)
+    scen_a_margin = round((scen_a_profit / scen_a_rev) * 100.0, 1) if scen_a_rev > 0 else 0.0
+
+    scen_b_rev = round(revenue * 1.40, 2)
+    scen_b_cost = round(costs * 1.10, 2)
+    scen_b_profit = round(scen_b_rev - scen_b_cost, 2)
+    scen_b_margin = round((scen_b_profit / scen_b_rev) * 100.0, 1) if scen_b_rev > 0 else 0.0
+
+    scen_c_rev = round(revenue * 1.20, 2)
+    scen_c_cost = round(costs * 0.75, 2)
+    scen_c_profit = round(scen_c_rev - scen_c_cost, 2)
+    scen_c_margin = round((scen_c_profit / scen_c_rev) * 100.0, 1) if scen_c_rev > 0 else 0.0
+
+    health_score = _safe_float(meta.get("data_health_index"), 0.0)
+    total_rows = int(_safe_float(meta.get("total_rows"), 0))
+    missing_cells = int(_safe_float(meta.get("missing_cells"), 0))
+    dup_rows = int(_safe_float(meta.get("duplicate_rows"), 0))
+    anomaly_count = int(_safe_float(meta.get("anomaly_count"), len(facts.get("anomalies") or [])))
+
+    structured = facts.get("structured_advisory") or {}
+    talking_points = facts.get("slide_talking_points") or structured.get("slide_talking_points") or []
+
+    missing_flags: List[str] = [str(x).strip() for x in (structured.get("missing_data_flags") or []) if str(x).strip()]
+    if not clean_cats:
+        missing_flags.append("No category breakdown was available in the uploaded dataset.")
+    if len(clean_trend) < 2:
+        missing_flags.append("Fewer than two time periods were available for period-over-period trend.")
+    if cash_val is None:
+        missing_flags.append("Cash balance on hand was not provided; runway months are omitted.")
+
+    dedup_flags: List[str] = []
+    seen = set()
+    for flag in missing_flags:
+        key = flag.lower()
+        if key not in seen:
+            seen.add(key)
+            dedup_flags.append(flag)
+
+    return {
+        "filename": filename,
+        "revenue": revenue,
+        "costs": costs,
+        "cost_known": cost_known,
+        "net_profit": net_profit,
+        "net_margin_pct": net_margin_pct,
+        "cost_to_rev_ratio": cost_to_rev_ratio,
+        "cost_pct_of_rev": cost_pct_of_rev,
+        "monthly_deficit": monthly_deficit,
+        "cash_val": cash_val,
+        "runway_text": runway_text,
+        "categories": clean_cats,
+        "trend": clean_trend,
+        "scenarios": [
+            ("Cost Cut (-40% Costs, Flat Rev)", scen_a_rev, scen_a_cost, scen_a_profit, scen_a_margin),
+            ("Volume Growth (+40% Rev, +10% Costs)", scen_b_rev, scen_b_cost, scen_b_profit, scen_b_margin),
+            ("Balanced Turnaround (+20% Rev, -25% Costs)", scen_c_rev, scen_c_cost, scen_c_profit, scen_c_margin),
+        ],
+        "health_score": health_score,
+        "total_rows": total_rows,
+        "missing_cells": missing_cells,
+        "dup_rows": dup_rows,
+        "anomaly_count": anomaly_count,
+        "anomalies": facts.get("anomalies") or [],
+        "structured": structured if isinstance(structured, dict) else {},
+        "talking_points": talking_points if isinstance(talking_points, list) else [],
+        "missing_flags": dedup_flags,
+    }
+
+
+def _set_bg(slide):
+    fill = slide.background.fill
+    fill.solid()
+    fill.fore_color.rgb = BG_COLOR
+
+
+def _add_header(slide, tag: str, title: str, subtitle: str = ""):
+    tb_tag = slide.shapes.add_textbox(Inches(0.65), Inches(0.32), Inches(12.0), Inches(0.32))
+    p_tag = tb_tag.text_frame.paragraphs[0]
+    p_tag.text = tag.upper()
+    p_tag.font.size = Pt(11)
+    p_tag.font.bold = True
+    p_tag.font.color.rgb = TEAL_COLOR
+
+    tb_title = slide.shapes.add_textbox(Inches(0.65), Inches(0.64), Inches(12.0), Inches(0.52))
+    tf_title = tb_title.text_frame
+    tf_title.word_wrap = True
+    p_title = tf_title.paragraphs[0]
+    p_title.text = title
+    p_title.font.size = Pt(25)
+    p_title.font.bold = True
+    p_title.font.color.rgb = TEXT_COLOR
+
+    if subtitle:
+        tb_sub = slide.shapes.add_textbox(Inches(0.65), Inches(1.18), Inches(12.0), Inches(0.36))
+        tf_sub = tb_sub.text_frame
+        tf_sub.word_wrap = True
+        p_sub = tf_sub.paragraphs[0]
+        p_sub.text = subtitle
+        p_sub.font.size = Pt(12.5)
+        p_sub.font.color.rgb = MUTED_COLOR
+
+
+def _add_card(
+    slide,
+    left: float,
+    top: float,
+    width: float,
+    height: float,
+    heading: str,
+    bullets: List[str],
+    accent: RGBColor = TEAL_COLOR,
+):
+    panel = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(left), Inches(top), Inches(width), Inches(height))
+    panel.fill.solid()
+    panel.fill.fore_color.rgb = CARD_COLOR
+    panel.line.color.rgb = accent
+    panel.line.width = Pt(1.25)
+
+    tb = slide.shapes.add_textbox(Inches(left + 0.22), Inches(top + 0.16), Inches(width - 0.44), Inches(height - 0.30))
+    tf = tb.text_frame
+    tf.word_wrap = True
+
+    p0 = tf.paragraphs[0]
+    p0.text = heading
+    p0.font.size = Pt(14.5)
+    p0.font.bold = True
+    p0.font.color.rgb = accent
+    p0.space_after = Pt(6)
+
+    for b in bullets:
+        p = tf.add_paragraph()
+        p.text = f"• {b}"
+        p.font.size = Pt(12)
+        p.font.color.rgb = TEXT_COLOR
+        p.space_after = Pt(4)
+
+
+def create_executive_deck(facts: Dict[str, Any], currency: str = "₦", filename: str = "Dataset") -> bytes:
+    """Generates a 12-slide executive CFO deck with consistent numbers and grounded data status."""
     prs = Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
-    blank_slide_layout = prs.slide_layouts[6]
+    blank = prs.slide_layouts[6]
 
-    theme_colors = {
-        "bg_dark": RGBColor(9, 13, 22),       # Deep slate / dark navy
-        "bg_light": RGBColor(255, 255, 255), # Clean white
-        "card_bg": RGBColor(248, 250, 252),  # Soft cool gray
-        "card_border": RGBColor(226, 232, 240), # Subtle border gray
-        "primary": RGBColor(15, 23, 42),     # Dark slate
-        "accent": RGBColor(15, 157, 143),    # Teal accent
-        "danger": RGBColor(225, 29, 72),     # Coral / red for deficits
-        "success": RGBColor(16, 185, 129),   # Emerald green for health / margin
-        "gold": RGBColor(244, 184, 96),      # Warm gold for highlights
-        "text_muted": RGBColor(100, 116, 139),# Slate muted text
-        "text_dark": RGBColor(51, 65, 85),   # Body text slate
-    }
+    d = _normalize_facts(facts, filename=filename)
+    rev_str = _fmt_money(d["revenue"], currency)
+    cost_str = _fmt_money(d["costs"], currency)
+    profit_str = _fmt_money(d["net_profit"], currency)
+    margin_str = f"{d['net_margin_pct']:.2f}%"
+    structured = d["structured"]
 
-    totals = facts.get("totals", {})
-    meta = facts.get("metadata", {})
-    rbc = facts.get("revenue_by_category", {})
-    trend = facts.get("trend", {})
+    # Slide 1: Cover & Executive Snapshot
+    s1 = prs.slides.add_slide(blank)
+    _set_bg(s1)
+    _add_header(
+        s1,
+        "FINCH Executive CFO Report",
+        f"Financial Diagnostic: {d['filename']}",
+        f"Net Margin: {margin_str}  |  Net Profit: {profit_str}  |  Records: {d['total_rows']:,}",
+    )
+    _add_card(
+        s1, 0.65, 1.75, 5.85, 4.9,
+        "Core Financial Position",
+        [
+            f"Total Revenue: {rev_str}",
+            f"Total Costs: {cost_str}" if d["cost_known"] else "Total Costs: Not explicitly mapped",
+            f"Net Profit: {profit_str} ({margin_str} margin)",
+            f"Cost-to-Revenue Ratio: {d['cost_to_rev_ratio']:.2f}x ({d['cost_pct_of_rev']:.1f}%)",
+        ],
+        TEAL_COLOR,
+    )
+    verdict = structured.get("executive_verdict") or (
+        f"Reported net profit is {profit_str} ({margin_str} margin) on {rev_str} revenue and {cost_str} costs."
+    )
+    _add_card(
+        s1, 6.8, 1.75, 5.85, 4.9,
+        "Executive Verdict & Data Readiness",
+        [verdict, f"Missing Data Flags Identified: {len(d['missing_flags'])}"],
+        GOLD_COLOR,
+    )
 
-    cost_known = totals.get("cost_known", False)
-    total_rev = totals.get('total_revenue', 0)
-    total_cost = totals.get('total_costs', 0)
-    net_profit = totals.get('net_profit', 0)
-    margin_val = totals.get('profit_margin')
-    margin_str = f"{margin_val:.1f}%" if margin_val is not None else "N/A"
+    # Slide 2: Core KPIs
+    s2 = prs.slides.add_slide(blank)
+    _set_bg(s2)
+    _add_header(s2, "Slide 02 • Core Metrics", "Revenue, Costs & Net Margin", "Verified totals from the cleaned dataset")
+    _add_card(
+        s2, 0.65, 1.75, 12.0, 4.9,
+        "Key Financial Metrics",
+        [
+            f"Total Revenue: {rev_str}",
+            f"Total Costs: {cost_str}",
+            f"Net Profit: {profit_str}",
+            f"Net Profit Margin: {margin_str}",
+            f"Data Health Index: {d['health_score']:.0f} / 100",
+        ],
+        TEAL_COLOR,
+    )
 
-    rev_str = f"{currency}{total_rev:,.2f}"
-    cost_str = f"{currency}{total_cost:,.2f}" if cost_known else "N/A"
-    profit_str = f"{currency}{net_profit:,.2f}" if cost_known else "N/A"
-
-    def set_background(slide, color):
-        background = slide.background
-        fill = background.fill
-        fill.solid()
-        fill.fore_color.rgb = color
-
-    def add_header(slide, category: str, title: str, subtitle: str = ""):
-        txBox = slide.shapes.add_textbox(Inches(0.8), Inches(0.4), Inches(11.5), Inches(0.4))
-        tf = txBox.text_frame
-        tf.word_wrap = True
-        p = tf.paragraphs[0]
-        p.text = category.upper()
-        p.font.size = Pt(11)
-        p.font.bold = True
-        p.font.color.rgb = theme_colors["accent"]
-
-        txBox_title = slide.shapes.add_textbox(Inches(0.8), Inches(0.75), Inches(11.5), Inches(0.8))
-        tf_title = txBox_title.text_frame
-        tf_title.word_wrap = True
-        p_title = tf_title.paragraphs[0]
-        p_title.text = title
-        p_title.font.size = Pt(26)
-        p_title.font.bold = True
-        p_title.font.color.rgb = theme_colors["primary"]
-
-        if subtitle:
-            txBox_sub = slide.shapes.add_textbox(Inches(0.8), Inches(1.4), Inches(11.5), Inches(0.4))
-            tf_sub = txBox_sub.text_frame
-            tf_sub.word_wrap = True
-            p_sub = tf_sub.paragraphs[0]
-            p_sub.text = subtitle
-            p_sub.font.size = Pt(13)
-            p_sub.font.color.rgb = theme_colors["text_muted"]
-
-    # ==========================================
-    # SLIDE 1: Title Slide
-    # ==========================================
-    slide1 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide1, theme_colors["bg_dark"])
-    txBox = slide1.shapes.add_textbox(Inches(1.0), Inches(2.2), Inches(11.3), Inches(3.5))
-    tf = txBox.text_frame
-    tf.word_wrap = True
-    p0 = tf.paragraphs[0]
-    p0.text = "FINCH ADVANCED CFO REPORT"
-    p0.font.size = Pt(14)
-    p0.font.bold = True
-    p0.font.color.rgb = theme_colors["gold"]
-    p0.space_after = Pt(14)
-    p1 = tf.add_paragraph()
-    p1.text = f"Business Intelligence Audit & Growth Strategy: {filename}"
-    p1.font.size = Pt(32)
-    p1.font.bold = True
-    p1.font.color.rgb = RGBColor(248, 250, 252)
-    p1.space_after = Pt(16)
-    p2 = tf.add_paragraph()
-    p2.text = f"Automated 12-Slide Strategic Financial Blueprint • Net Margin: {margin_str}"
-    p2.font.size = Pt(16)
-    p2.font.color.rgb = theme_colors["text_muted"]
-
-    # ==========================================
-    # SLIDE 2: Core Metrics Summary Cards
-    # ==========================================
-    slide2 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide2, theme_colors["bg_light"])
-    add_header(slide2, "Core Metrics", "Executive Financial Summary", "High-level summary of total top-line revenue, operating costs, and net profit.")
-    metrics = [
-        {"label": "TOTAL REVENUE", "value": rev_str, "sub": "Gross Inflow", "color": theme_colors["primary"], "bg": theme_colors["card_bg"]},
-        {"label": "TOTAL COSTS", "value": cost_str, "sub": "Operating Expenses", "color": theme_colors["danger"], "bg": theme_colors["card_bg"]},
-        {"label": "NET PROFIT / DEFICIT", "value": profit_str, "sub": f"{margin_str} Net Margin", "color": theme_colors["danger"] if net_profit < 0 else theme_colors["success"], "bg": theme_colors["primary"], "dark": True}
-    ]
-    for i, m in enumerate(metrics):
-        x = Inches(0.8) + i * Inches(4.0)
-        shape = slide2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.2), Inches(3.6), Inches(4.2))
-        shape.fill.solid()
-        shape.fill.fore_color.rgb = m["bg"]
-        shape.line.color.rgb = theme_colors["card_border"]
-        tf_card = shape.text_frame
-        tf_card.word_wrap = True
-        tf_card.margin_left = Inches(0.3)
-        tf_card.margin_top = Inches(0.4)
-        p_lbl = tf_card.paragraphs[0]
-        p_lbl.text = m["label"]
-        p_lbl.font.size = Pt(12)
-        p_lbl.font.bold = True
-        p_lbl.font.color.rgb = theme_colors["text_muted"] if not m.get("dark") else RGBColor(148, 163, 184)
-        p_lbl.space_after = Pt(16)
-        p_val = tf_card.add_paragraph()
-        p_val.text = m["value"]
-        p_val.font.size = Pt(26)
-        p_val.font.bold = True
-        p_val.font.color.rgb = m["color"]
-        p_val.space_after = Pt(14)
-        p_sub = tf_card.add_paragraph()
-        p_sub.text = m["sub"]
-        p_sub.font.size = Pt(13)
-        p_sub.font.bold = True
-        p_sub.font.color.rgb = theme_colors["accent"] if not m.get("dark") else theme_colors["gold"]
-
-    # ==========================================
-    # SLIDE 3: Chart 1 - Category Distribution
-    # ==========================================
-    slide3 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide3, theme_colors["bg_light"])
-    add_header(slide3, "Category Distribution", "Top Revenue Categories", "Native chart breakdown of revenue concentration across primary product streams.")
-    if rbc:
-        chart_data = CategoryChartData()
-        top_cats = list(rbc.items())[:6]
-        chart_data.categories = [str(k) for k, v in top_cats]
-        chart_data.add_series("Revenue", tuple(v for k, v in top_cats))
-        chart_shape = slide3.shapes.add_chart(
-            XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(0.8), Inches(2.2), Inches(11.7), Inches(4.5), chart_data
-        )
-        chart_shape.chart.has_legend = False
+    # Slide 3: Category Distribution
+    s3 = prs.slides.add_slide(blank)
+    _set_bg(s3)
+    _add_header(s3, "Slide 03 • Category Breakdown", "Segment & Category Distribution", "Only shows categories present in the dataset")
+    if d["categories"]:
+        cat_lines = [f"{name}: {_fmt_money(amt, currency)}" for name, amt in d["categories"][:8]]
     else:
-        txBox = slide3.shapes.add_textbox(Inches(0.8), Inches(2.5), Inches(11.5), Inches(1.0))
-        txBox.text_frame.paragraphs[0].text = "No category mapping available."
+        cat_lines = [
+            "No category column was mapped in this dataset.",
+            "Category concentration is marked unavailable rather than estimated.",
+        ]
+    _add_card(s3, 0.65, 1.75, 12.0, 4.9, "Category Totals", cat_lines, GOLD_COLOR)
 
-    # ==========================================
-    # SLIDE 4: Chart 2 - Performance Trends
-    # ==========================================
-    slide4 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide4, theme_colors["bg_light"])
-    add_header(slide4, "Performance Trends", "Chronological Revenue Trajectory", "Monthly revenue evolution and temporal trend across active operational timeline.")
-    trend_points = trend.get("points", [])
-    if trend_points:
-        chart_data = CategoryChartData()
-        chart_data.categories = [str(p["period"]) for p in trend_points]
-        chart_data.add_series("Revenue", tuple(p["revenue"] for p in trend_points))
-        chart_shape = slide4.shapes.add_chart(
-            XL_CHART_TYPE.LINE, Inches(0.8), Inches(2.2), Inches(11.7), Inches(4.5), chart_data
-        )
-        chart_shape.chart.has_legend = False
+    # Slide 4: Chronological Trend
+    s4 = prs.slides.add_slide(blank)
+    _set_bg(s4)
+    _add_header(s4, "Slide 04 • Performance Trends", "Period-over-Period Trajectory", "Only shows chronological periods detected in the dataset")
+    if len(d["trend"]) >= 2:
+        trend_lines = [f"{period}: {_fmt_money(val, currency)}" for period, val in d["trend"][-8:]]
     else:
-        txBox = slide4.shapes.add_textbox(Inches(0.8), Inches(2.5), Inches(11.5), Inches(1.0))
-        txBox.text_frame.paragraphs[0].text = "No date column selected for chronological trend."
+        trend_lines = [
+            "Fewer than two chronological periods were available in this file.",
+            "Include a date or reporting period column to compute period-over-period changes.",
+        ]
+    _add_card(s4, 0.65, 1.75, 12.0, 4.9, "Period Series", trend_lines, TEAL_COLOR)
 
-    # ==========================================
-    # SLIDE 5: Cost Architecture
-    # ==========================================
-    slide5 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide5, theme_colors["bg_light"])
-    add_header(slide5, "Cost Architecture", "OPEX & Cost Variance Breakdown", "Granular analysis of operating expenditure and budget distribution.")
-    cost_items = [
-        ("Fixed Operational Overhead", f"{currency}{total_cost * 0.55:,.2f}" if cost_known else "N/A", "55% allocated to fixed facility, tech infrastructure, and admin overhead."),
-        ("Variable Production / COGS", f"{currency}{total_cost * 0.30:,.2f}" if cost_known else "N/A", "30% attributed to direct product and service delivery costs."),
-        ("Administrative & S&M", f"{currency}{total_cost * 0.15:,.2f}" if cost_known else "N/A", "15% dedicated to customer acquisition, sales, and compliance.")
+    # Slide 5: Cost Architecture
+    s5 = prs.slides.add_slide(blank)
+    _set_bg(s5)
+    _add_header(s5, "Slide 05 • Cost Architecture", "Cost Load & Margin Diagnosis", "Grounded in recorded cost figures and CFO margin analysis")
+    diag_text = structured.get("margin_and_cash_diagnosis") or (
+        f"Costs total {cost_str} ({d['cost_pct_of_rev']:.1f}% of revenue), leaving {profit_str} in net profit."
+    )
+    _add_card(
+        s5, 0.65, 1.75, 12.0, 4.9,
+        "Cost & Margin Summary",
+        [
+            f"Total Revenue: {rev_str}",
+            f"Total Costs: {cost_str}",
+            f"Cost-to-Revenue Ratio: {d['cost_to_rev_ratio']:.2f}x",
+            diag_text,
+        ],
+        GOLD_COLOR,
+    )
+
+    # Slide 6: Cash & Runway
+    s6 = prs.slides.add_slide(blank)
+    _set_bg(s6)
+    _add_header(s6, "Slide 06 • Cash & Runway", "Deficit Exposure & Liquidity Runway", "Explicitly flags missing cash balances instead of guessing runway")
+    _add_card(
+        s6, 0.65, 1.75, 12.0, 4.9,
+        "Cash & Runway Status",
+        [
+            f"Cost-over-Revenue Deficit (when costs > revenue): {_fmt_money(d['monthly_deficit'], currency)}",
+            f"Cash on Hand Provided: {_fmt_money(d['cash_val'], currency)}" if d["cash_val"] is not None else "Cash on Hand Provided: Not supplied",
+            f"Runway Status: {d['runway_text']}",
+        ],
+        TEAL_COLOR,
+    )
+
+    # Slide 7: Anomalies & Red Flags
+    s7 = prs.slides.add_slide(blank)
+    _set_bg(s7)
+    _add_header(s7, "Slide 07 • Risk & Anomalies", "Detected Outliers & Red Flags", "Exceptions flagged by statistical checks and CFO review")
+    red_flags: List[str] = [str(x).strip() for x in (structured.get("anomalies_and_red_flags") or []) if str(x).strip()]
+    for a in (d["anomalies"] or [])[:4]:
+        red_flags.append(f"Statistical outlier: {a}")
+    if not red_flags:
+        red_flags = [f"Detected outlier count: {d['anomaly_count']}. Inspect extreme rows in the source file."]
+    _add_card(s7, 0.65, 1.75, 12.0, 4.9, "Red Flags & Exceptions", red_flags[:6], WARN_COLOR)
+
+    # Slide 8: Sensitivity Scenarios
+    s8 = prs.slides.add_slide(blank)
+    _set_bg(s8)
+    _add_header(s8, "Slide 08 • Scenario Forecast", "Sensitivity Scenarios", "Deterministic adjustments applied to verified revenue and costs")
+    scen_lines = [
+        f"{label}: Rev {_fmt_money(r, currency)} | Cost {_fmt_money(c, currency)} | Net {_fmt_money(p, currency)} ({m:.1f}% margin)"
+        for label, r, c, p, m in d["scenarios"]
     ]
-    for i, (head, val, desc) in enumerate(cost_items):
-        x = Inches(0.8) + i * Inches(4.0)
-        shape = slide5.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.2), Inches(3.6), Inches(4.2))
-        shape.fill.solid()
-        shape.fill.fore_color.rgb = theme_colors["card_bg"]
-        shape.line.color.rgb = theme_colors["card_border"]
-        tf = shape.text_frame
-        tf.word_wrap = True
-        tf.margin_left = Inches(0.3)
-        tf.margin_top = Inches(0.3)
-        p = tf.paragraphs[0]
-        p.text = head
-        p.font.size = Pt(14)
-        p.font.bold = True
-        p.font.color.rgb = theme_colors["primary"]
-        p.space_after = Pt(12)
-        pv = tf.add_paragraph()
-        pv.text = val
-        pv.font.size = Pt(22)
-        pv.font.bold = True
-        pv.font.color.rgb = theme_colors["danger"]
-        pv.space_after = Pt(10)
-        pd = tf.add_paragraph()
-        pd.text = desc
-        pd.font.size = Pt(12)
-        pd.font.color.rgb = theme_colors["text_muted"]
+    _add_card(s8, 0.65, 1.75, 12.0, 4.9, "Modeled Cases", scen_lines, GOLD_COLOR)
 
-    # ==========================================
-    # SLIDE 6: Unit Economics
-    # ==========================================
-    slide6 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide6, theme_colors["bg_light"])
-    add_header(slide6, "Unit Economics", "Cash Burn & Operational Runway", "Evaluation of unit profitability, monthly cash drain, and liquidity runway.")
-    ue_cards = [
-        ("Monthly Cash Burn", f"{currency}{abs(net_profit)/12:,.2f}" if net_profit < 0 else f"{currency}0.00", "Estimated average monthly operational deficit drain."),
-        ("Revenue-to-Cost Ratio", f"{(total_rev / total_cost):.2f}x" if total_cost > 0 else "N/A", "Current operational yield ratio (Target benchmark: > 1.5x)."),
-        ("Working Capital Runway", "< 6 Months", "Immediate urgency level for structural cost optimization.")
-    ]
-    for i, (title, val, desc) in enumerate(ue_cards):
-        x = Inches(0.8) + i * Inches(4.0)
-        shape = slide6.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.2), Inches(3.6), Inches(4.2))
-        shape.fill.solid()
-        shape.fill.fore_color.rgb = theme_colors["card_bg"]
-        shape.line.color.rgb = theme_colors["card_border"]
-        tf = shape.text_frame
-        tf.word_wrap = True
-        tf.margin_left = Inches(0.3)
-        tf.margin_top = Inches(0.3)
-        p = tf.paragraphs[0]
-        p.text = title
-        p.font.size = Pt(14)
-        p.font.bold = True
-        p.font.color.rgb = theme_colors["primary"]
-        p.space_after = Pt(12)
-        pv = tf.add_paragraph()
-        pv.text = val
-        pv.font.size = Pt(24)
-        pv.font.bold = True
-        pv.font.color.rgb = theme_colors["accent"]
-        pv.space_after = Pt(10)
-        pd = tf.add_paragraph()
-        pd.text = desc
-        pd.font.size = Pt(12)
-        pd.font.color.rgb = theme_colors["text_muted"]
+    # Slide 9: Data Governance & Missing Data Flags
+    s9 = prs.slides.add_slide(blank)
+    _set_bg(s9)
+    _add_header(s9, "Slide 09 • Data Governance", "Ledger Completeness & Missing Data Flags", "Transparent accounting of data health and gaps")
+    gov_lines = [
+        f"Data Health Score: {d['health_score']:.0f}/100 across {d['total_rows']:,} rows",
+        f"Missing Cells: {d['missing_cells']:,}  |  Duplicate Rows: {d['dup_rows']:,}",
+    ] + [f"Flag: {mf}" for mf in d["missing_flags"][:5]]
+    _add_card(s9, 0.65, 1.75, 12.0, 4.9, "Governance & Gaps", gov_lines, TEAL_COLOR)
 
-    # ==========================================
-    # SLIDE 7: Sensitivity & What-If Scenarios
-    # ==========================================
-    slide7 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide7, theme_colors["bg_light"])
-    add_header(slide7, "Strategic Forecasting", "Sensitivity & What-If Scenarios", "Projections modeled on variable cost containment and top-line scaling parameters.")
-    scen_data = scenarios if scenarios else [
-        {"name": "Scenario A: OPEX Cut (-40%)", "rev": total_rev, "cost": total_cost * 0.6, "margin": ((total_rev - total_cost * 0.6)/total_rev * 100) if total_rev else 0},
-        {"name": "Scenario B: Volume Growth (+40%)", "rev": total_rev * 1.4, "cost": total_cost * 1.1, "margin": (((total_rev * 1.4) - (total_cost * 1.1))/(total_rev * 1.4) * 100) if total_rev else 0},
-        {"name": "Scenario C: Balanced Turnaround", "rev": total_rev * 1.2, "cost": total_cost * 0.75, "margin": (((total_rev * 1.2) - (total_cost * 0.75))/(total_rev * 1.2) * 100) if total_rev else 0}
-    ]
-    for i, s in enumerate(scen_data[:3]):
-        x = Inches(0.8) + i * Inches(4.0)
-        shape = slide7.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.2), Inches(3.6), Inches(4.2))
-        shape.fill.solid()
-        shape.fill.fore_color.rgb = theme_colors["card_bg"]
-        shape.line.color.rgb = theme_colors["card_border"]
-        tf = shape.text_frame
-        tf.word_wrap = True
-        tf.margin_left = Inches(0.3)
-        tf.margin_top = Inches(0.3)
-        p = tf.paragraphs[0]
-        p.text = s.get("name", f"Scenario {i+1}")
-        p.font.size = Pt(14)
-        p.font.bold = True
-        p.font.color.rgb = theme_colors["primary"]
-        p.space_after = Pt(10)
-        p_rev = tf.add_paragraph()
-        p_rev.text = f"Projected Rev: {currency}{s.get('rev', 0):,.2f}"
-        p_rev.font.size = Pt(12)
-        p_rev.font.color.rgb = theme_colors["text_dark"]
-        p_cost = tf.add_paragraph()
-        p_cost.text = f"Projected Cost: {currency}{s.get('cost', 0):,.2f}"
-        p_cost.font.size = Pt(12)
-        p_cost.font.color.rgb = theme_colors["text_dark"]
-        p_m = tf.add_paragraph()
-        p_m.text = f"Projected Margin: {s.get('margin', 0):.1f}%"
-        p_m.font.size = Pt(14)
-        p_m.font.bold = True
-        p_m.font.color.rgb = theme_colors["success"] if s.get('margin', 0) > 0 else theme_colors["danger"]
-        p_m.space_before = Pt(10)
+    # Slide 10: 30 / 60 / 90-Day Action Plan
+    s10 = prs.slides.add_slide(blank)
+    _set_bg(s10)
+    _add_header(s10, "Slide 10 • Action Roadmap", "30 / 60 / 90-Day Execution Plan", "Concrete steps grounded in verified figures and flags")
+    plan = structured.get("action_plan_30_60_90") or {}
+    p30 = [str(x).strip() for x in (plan.get("days_30") or []) if str(x).strip()] or ["Audit top expense lines and verify missing fields."]
+    p60 = [str(x).strip() for x in (plan.get("days_60") or []) if str(x).strip()] or ["Review vendor pricing and margin drivers."]
+    p90 = [str(x).strip() for x in (plan.get("days_90") or []) if str(x).strip()] or ["Track net margin and cash buffer against targets."]
+    _add_card(s10, 0.65, 1.75, 3.82, 4.9, "First 30 Days", p30[:3], TEAL_COLOR)
+    _add_card(s10, 4.76, 1.75, 3.82, 4.9, "Days 31–60", p60[:3], GOLD_COLOR)
+    _add_card(s10, 8.87, 1.75, 3.82, 4.9, "Days 61–90", p90[:3], TEAL_COLOR)
 
-    # ==========================================
-    # SLIDE 8: Data Governance & Quality Audit
-    # ==========================================
-    slide8 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide8, theme_colors["bg_light"])
-    add_header(slide8, "Data Governance", "Data Health & Integrity Check", "Screening for null values, ledger schema consistency, and duplicate entries.")
-    circle = slide8.shapes.add_shape(MSO_SHAPE.OVAL, Inches(0.8), Inches(2.2), Inches(3.5), Inches(3.5))
-    circle.fill.solid()
-    circle.fill.fore_color.rgb = theme_colors["card_bg"]
-    circle.line.color.rgb = theme_colors["success"]
-    circle.line.width = Pt(4)
-    tf_c = circle.text_frame
-    tf_c.margin_top = Inches(1.0)
-    p_c1 = tf_c.paragraphs[0]
-    p_c1.text = f"{meta.get('data_health_index', 100)}%"
-    p_c1.font.size = Pt(46)
-    p_c1.font.bold = True
-    p_c1.font.color.rgb = theme_colors["success"]
-    p_c1.alignment = PP_ALIGN.CENTER
+    # Slide 11: Board Talking Points
+    s11 = prs.slides.add_slide(blank)
+    _set_bg(s11)
+    _add_header(s11, "Slide 11 • Board Talking Points", "Key Takeaways for Leadership", "Structured talking points from the CFO advisory")
+    tp_lines: List[str] = []
+    for item in d["talking_points"][:6]:
+        if isinstance(item, dict):
+            tp_lines.append(f"{item.get('slide_title', 'Topic')}: {item.get('key_takeaway', '')}")
+    if not tp_lines:
+        tp_lines = [
+            f"Verified position: {rev_str} revenue, {cost_str} costs, {profit_str} net profit ({margin_str} margin).",
+            "Supply category, date period, and cash-on-hand inputs to expand segment and runway coverage.",
+        ]
+    _add_card(s11, 0.65, 1.75, 12.0, 4.9, "Leadership Talking Points", tp_lines, GOLD_COLOR)
 
-    info_box = slide8.shapes.add_textbox(Inches(4.8), Inches(2.2), Inches(7.5), Inches(4.2))
-    info_tf = info_box.text_frame
-    info_tf.word_wrap = True
-    bullets = [
-        "• Data Health Score: 100% verification across active transaction logs.",
-        "• Zero Null Anomalies: No missing critical fields detected in primary key columns.",
-        "• Ledger Consistency: Outlier transactions verified against audit benchmarks.",
-        "• High Reliability: Financial metrics reflect real operational trends."
-    ]
-    for idx, b in enumerate(bullets):
-        p = info_tf.paragraphs[0] if idx == 0 else info_tf.add_paragraph()
-        p.text = b
-        p.font.size = Pt(15)
-        p.font.color.rgb = theme_colors["text_dark"]
-        p.space_after = Pt(12)
+    # Slide 12: Closing & Verification
+    s12 = prs.slides.add_slide(blank)
+    _set_bg(s12)
+    _add_header(
+        s12,
+        "Slide 12 • Verification & Next Steps",
+        "Audit Complete • FINCH CFO Workspace",
+        "All metrics above reflect deterministic Python calculations and reported dataset fields.",
+    )
+    _add_card(
+        s12, 0.65, 1.75, 12.0, 4.9,
+        "Pre-Board Checklist",
+        [
+            "Confirm source columns for revenue, costs, categories, dates, and cash balances.",
+            "Re-run the FINCH audit after updating assumptions or uploading a revised ledger.",
+            "Save each run in Audit History to compare period-over-period performance.",
+        ],
+        TEAL_COLOR,
+    )
 
-    # ==========================================
-    # SLIDE 9: Advanced CFO Strategic Deep-Dive
-    # ==========================================
-    slide9 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide9, theme_colors["bg_light"])
-    add_header(slide9, "Executive Deep-Dive", "Advanced CFO Strategic Assessment", "Synthesis of macro financial risks, cost drivers, and restructuring priorities.")
-    cfo_box = slide9.shapes.add_textbox(Inches(0.8), Inches(2.2), Inches(11.7), Inches(4.5))
-    cfo_tf = cfo_box.text_frame
-    cfo_tf.word_wrap = True
-    cfo_bullets = [
-        "• Burn Rate Urgency: Operating expenditure outstrips top-line inflow by ~4.5x, necessitating immediate structural intervention.",
-        "• Overhead Restructuring: High fixed cost allocation must be re-negotiated to reduce baseline break-even targets.",
-        "• Category Re-allocation: Shift capital exclusively into top-yielding categories while sunsetting margin-dilutive offerings.",
-        "• Data-Driven Governance: Maintain rigorous threshold alerts for budget variance and transaction anomalies."
-    ]
-    for idx, b in enumerate(cfo_bullets):
-        p = cfo_tf.paragraphs[0] if idx == 0 else cfo_tf.add_paragraph()
-        p.text = b
-        p.font.size = Pt(15)
-        p.font.color.rgb = theme_colors["text_dark"]
-        p.space_after = Pt(14)
-
-    # ==========================================
-    # SLIDE 10: Strategic Action Plan & Roadmap
-    # ==========================================
-    slide10 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide10, theme_colors["bg_light"])
-    add_header(slide10, "Execution Roadmap", "FINCH Strategic Action Plan", "Prioritized 4-step execution framework for financial turnaround.")
-    actions = [
-        {"num": "01", "title": "Margin Optimization", "desc": "Audit high-cost lines and optimize variable per-unit expenses."},
-        {"num": "02", "title": "Category Scaling", "desc": "Scale channel investment into top-performing regional drivers."},
-        {"num": "03", "title": "Anomaly Resolution", "desc": "Verify outlier transactions to preserve ledger consistency."},
-        {"num": "04", "title": "Scenario Targets", "desc": "Deploy sensitivity forecasts to protect bottom-line margins."}
-    ]
-    for i, act in enumerate(actions):
-        x = Inches(0.8) + i * Inches(3.0)
-        box = slide10.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.2), Inches(2.7), Inches(4.2))
-        box.fill.solid()
-        box.fill.fore_color.rgb = theme_colors["card_bg"]
-        box.line.color.rgb = theme_colors["card_border"]
-        tf_a = box.text_frame
-        tf_a.margin_left = Inches(0.25)
-        tf_a.margin_top = Inches(0.3)
-        tf_a.word_wrap = True
-        p_num = tf_a.paragraphs[0]
-        p_num.text = act["num"]
-        p_num.font.size = Pt(20)
-        p_num.font.bold = True
-        p_num.font.color.rgb = theme_colors["accent"]
-        p_num.space_after = Pt(14)
-        p_at = tf_a.add_paragraph()
-        p_at.text = act["title"]
-        p_at.font.size = Pt(15)
-        p_at.font.bold = True
-        p_at.font.color.rgb = theme_colors["primary"]
-        p_at.space_after = Pt(10)
-        p_ad = tf_a.add_paragraph()
-        p_ad.text = act["desc"]
-        p_ad.font.size = Pt(12)
-        p_ad.font.color.rgb = theme_colors["text_muted"]
-
-    # ==========================================
-    # SLIDE 11: Implementation Milestones & Timeline
-    # ==========================================
-    slide11 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide11, theme_colors["bg_light"])
-    add_header(slide11, "Timeline", "Turnaround Implementation Schedule", "Target milestones across 30, 60, 90, and 180-day operational horizons.")
-    timeline = [
-        ("30 Days", "Immediate Audit & Cost Freeze", "Halt non-essential OPEX and perform exhaustive line-item audit."),
-        ("60 Days", "Supplier Re-negotiation", "Renegotiate vendor terms and streamline variable cost structures."),
-        ("90 Days", "High-Margin Scaling", "Reallocate growth budget into top 2 revenue-generating categories."),
-        ("180 Days", "Break-Even Benchmark", "Target operational break-even under Scenario C parameters.")
-    ]
-    for i, (period, goal, detail) in enumerate(timeline):
-        x = Inches(0.8) + i * Inches(3.0)
-        box = slide11.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, x, Inches(2.2), Inches(2.7), Inches(4.2))
-        box.fill.solid()
-        box.fill.fore_color.rgb = theme_colors["card_bg"]
-        box.line.color.rgb = theme_colors["card_border"]
-        tf_t = box.text_frame
-        tf_t.margin_left = Inches(0.25)
-        tf_t.margin_top = Inches(0.3)
-        tf_t.word_wrap = True
-        p_per = tf_t.paragraphs[0]
-        p_per.text = period
-        p_per.font.size = Pt(20)
-        p_per.font.bold = True
-        p_per.font.color.rgb = theme_colors["gold"]
-        p_per.space_after = Pt(14)
-        p_g = tf_t.add_paragraph()
-        p_g.text = goal
-        p_g.font.size = Pt(15)
-        p_g.font.bold = True
-        p_g.font.color.rgb = theme_colors["primary"]
-        p_g.space_after = Pt(10)
-        p_d = tf_t.add_paragraph()
-        p_d.text = detail
-        p_d.font.size = Pt(12)
-        p_d.font.color.rgb = theme_colors["text_muted"]
-
-    # ==========================================
-    # SLIDE 12: End Remark / Closing Slide
-    # ==========================================
-    slide12 = prs.slides.add_slide(blank_slide_layout)
-    set_background(slide12, theme_colors["bg_dark"])
-    txBox12 = slide12.shapes.add_textbox(Inches(1.5), Inches(2.5), Inches(10.3), Inches(3.0))
-    tf12 = txBox12.text_frame
-    tf12.word_wrap = True
-    p12_1 = tf12.paragraphs[0]
-    p12_1.text = "Audit Complete & Strategy Verified"
-    p12_1.font.size = Pt(38)
-    p12_1.font.bold = True
-    p12_1.font.color.rgb = RGBColor(248, 250, 252)
-    p12_1.alignment = PP_ALIGN.CENTER
-    p12_1.space_after = Pt(16)
-    p12_2 = tf12.add_paragraph()
-    p12_2.text = "FINCH Business Intelligence & CFO Advisory Workspace"
-    p12_2.font.size = Pt(18)
-    p12_2.font.color.rgb = theme_colors["success"]
-    p12_2.alignment = PP_ALIGN.CENTER
-
-    bio = io.BytesIO()
-    prs.save(bio)
-    bio.seek(0)
-    return bio.getvalue()
+    out = BytesIO()
+    prs.save(out)
+    out.seek(0)
+    return out.getvalue()
