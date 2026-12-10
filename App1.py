@@ -1,5 +1,5 @@
 """
-App1.py - FINCH Spreadsheet Analyzer & Executive CFO Suite (Full Cinematic Splash & Phase 4 Backend)
+App1.py - FINCH Spreadsheet Analyzer & Executive CFO Suite
 """
 import os
 from datetime import datetime
@@ -10,8 +10,12 @@ import pandas as pd
 import requests
 import streamlit as st
 
-# Import modular backend functions
 from analysis import clean_data, detect_outliers, extract_kpis, generate_health_score
+from charts_builder import (
+    make_live_category_figure,
+    make_live_trend_figure,
+    make_live_what_if_figure,
+)
 from database import (
     check_and_increment_daily_usage,
     create_user,
@@ -29,13 +33,13 @@ from deck_builder import create_executive_deck
 from finch_intro import show_finch_intro
 from simulator import run_simulation
 
-# FINCH Palette with #0B0F19 background
+# Strict FINCH Palette (#0B0F19, #111827, #0CA69F, #ECA953, #EBFFFF)
 FINCH_BG = "#0B0F19"
+FINCH_SURFACE = "#111827"
 FINCH_TEAL = "#0CA69F"
 FINCH_GOLD = "#ECA953"
 FINCH_WHITE = "#EBFFFF"
 
-# Page Configuration
 st.set_page_config(
     page_title="FINCH | Executive Financial Intelligence",
     page_icon="🦅",
@@ -58,7 +62,7 @@ def get_config_value(key: str, default: str = "") -> str:
 
 
 def apply_finch_theme():
-    """Applies #0B0F19 background across the app and styles FINCH UI components."""
+    """Applies #0B0F19 canvas and claymorphic card styling within FINCH's palette."""
     st.markdown(
         f"""
         <style>
@@ -83,14 +87,13 @@ def apply_finch_theme():
             [data-testid="stSidebar"] * {{
                 color: {FINCH_WHITE};
             }}
-            [data-testid="stVerticalBlock"] > div:has(> div > [data-testid="stImage"]),
             .finch-intro-seamless,
             .finch-intro-seamless > div {{
                 background-color: {FINCH_BG} !important;
             }}
             [data-testid="stImage"] img {{
                 background-color: {FINCH_BG} !important;
-                border-radius: 12px;
+                border-radius: 16px;
             }}
             h1, h2, h3, .finch-heading {{
                 color: {FINCH_WHITE} !important;
@@ -100,28 +103,28 @@ def apply_finch_theme():
                 color: {FINCH_GOLD} !important;
                 font-weight: 700;
             }}
-            .finch-teal-text {{
-                color: {FINCH_TEAL} !important;
-                font-weight: 600;
-            }}
             .finch-muted {{
-                color: rgba(235, 255, 255, 0.78);
-                font-size: 0.95rem;
-                line-height: 1.5;
+                color: rgba(235, 255, 255, 0.82);
+                font-size: 0.96rem;
+                line-height: 1.55;
             }}
             .finch-card {{
-                background-color: {FINCH_BG};
+                background-color: {FINCH_SURFACE};
                 border: 1px solid rgba(12, 166, 159, 0.35);
-                border-radius: 12px;
-                padding: 1.15rem 1.25rem;
+                border-top: 2px solid rgba(235, 255, 255, 0.16);
+                border-radius: 18px;
+                padding: 1.2rem 1.35rem;
                 margin-bottom: 1rem;
+                box-shadow: 0 10px 22px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(235, 255, 255, 0.10);
             }}
             .finch-card-gold {{
-                background-color: {FINCH_BG};
+                background-color: {FINCH_SURFACE};
                 border: 1px solid rgba(236, 169, 83, 0.55);
-                border-radius: 12px;
-                padding: 1.1rem 1.25rem;
+                border-top: 2px solid rgba(236, 169, 83, 0.75);
+                border-radius: 18px;
+                padding: 1.15rem 1.35rem;
                 margin-bottom: 1rem;
+                box-shadow: 0 10px 22px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(236, 169, 83, 0.20);
             }}
             .finch-badge-teal {{
                 display: inline-block;
@@ -129,10 +132,10 @@ def apply_finch_theme():
                 color: {FINCH_TEAL};
                 border: 1px solid {FINCH_TEAL};
                 border-radius: 999px;
-                padding: 0.2rem 0.7rem;
+                padding: 0.22rem 0.75rem;
                 font-size: 0.78rem;
-                font-weight: 600;
-                margin-bottom: 0.5rem;
+                font-weight: 700;
+                margin-bottom: 0.55rem;
             }}
             .finch-badge-gold {{
                 display: inline-block;
@@ -140,16 +143,18 @@ def apply_finch_theme():
                 color: {FINCH_GOLD};
                 border: 1px solid {FINCH_GOLD};
                 border-radius: 999px;
-                padding: 0.2rem 0.7rem;
+                padding: 0.22rem 0.75rem;
                 font-size: 0.78rem;
-                font-weight: 600;
-                margin-bottom: 0.5rem;
+                font-weight: 700;
+                margin-bottom: 0.55rem;
             }}
             [data-testid="stMetric"] {{
-                background-color: {FINCH_BG};
+                background-color: {FINCH_SURFACE};
                 border: 1px solid rgba(12, 166, 159, 0.35);
-                border-radius: 12px;
-                padding: 0.85rem 1rem;
+                border-top: 2px solid rgba(235, 255, 255, 0.14);
+                border-radius: 16px;
+                padding: 0.9rem 1.05rem;
+                box-shadow: 0 8px 18px rgba(0, 0, 0, 0.38);
             }}
             [data-testid="stMetricLabel"] {{
                 color: rgba(235, 255, 255, 0.80) !important;
@@ -158,17 +163,18 @@ def apply_finch_theme():
                 color: {FINCH_WHITE} !important;
             }}
             .stTextInput input, .stSelectbox div[data-baseweb="select"] > div {{
-                background-color: {FINCH_BG} !important;
+                background-color: {FINCH_SURFACE} !important;
                 color: {FINCH_WHITE} !important;
                 border-color: rgba(12, 166, 159, 0.45) !important;
-                border-radius: 8px !important;
+                border-radius: 10px !important;
             }}
             .stButton > button[kind="primary"] {{
                 background-color: {FINCH_TEAL} !important;
                 color: {FINCH_BG} !important;
                 border: 1px solid {FINCH_TEAL} !important;
                 font-weight: 700 !important;
-                border-radius: 8px !important;
+                border-radius: 12px !important;
+                box-shadow: 0 6px 14px rgba(0, 0, 0, 0.35);
             }}
             .stButton > button[kind="primary"]:hover {{
                 background-color: {FINCH_GOLD} !important;
@@ -176,10 +182,10 @@ def apply_finch_theme():
                 color: {FINCH_BG} !important;
             }}
             .stButton > button:not([kind="primary"]) {{
-                background-color: {FINCH_BG} !important;
+                background-color: {FINCH_SURFACE} !important;
                 color: {FINCH_WHITE} !important;
-                border: 1px solid rgba(235, 255, 255, 0.35) !important;
-                border-radius: 8px !important;
+                border: 1px solid rgba(235, 255, 255, 0.30) !important;
+                border-radius: 12px !important;
             }}
             .stButton > button:not([kind="primary"]):hover {{
                 border-color: {FINCH_GOLD} !important;
@@ -285,7 +291,7 @@ def extract_live_chart_series(cleaned_df: pd.DataFrame) -> Dict[str, Any]:
 
 
 def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict):
-    """Renders live, interactive charts for the CFO audit brief using the current dataset."""
+    """Renders live, interactive charts for the CFO audit brief using charts_builder."""
     series = extract_live_chart_series(cleaned_df)
     cat_df: pd.DataFrame = series["cat_df"]
     trend_df: pd.DataFrame = series["trend_df"]
@@ -296,14 +302,17 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict):
 
     st.markdown("### 📉 Live Audit Charts (Plain-English View)")
     st.caption(
-        "These live charts update automatically whenever you upload a new file. "
-        "Money Coming In = revenue/sales; Total Spending = costs/expenses; Money Kept = net profit left over."
+        "These live charts update automatically as your dataset changes. "
+        "Money Coming In = revenue/sales • Total Spending = costs/expenses • Money Kept = net profit left over."
     )
 
     c_left, c_right = st.columns(2)
     with c_left:
-        st.markdown("**Money Coming In vs. Spending & Money Kept by Category**")
-        if not cat_df.empty:
+        st.markdown("**Money Coming In by Category**")
+        fig_cat = make_live_category_figure(series["rev_by_cat"], currency="₦")
+        if fig_cat is not None:
+            st.plotly_chart(fig_cat, use_container_width=True)
+        elif not cat_df.empty:
             st.bar_chart(cat_df, height=300)
         else:
             st.info(
@@ -318,16 +327,19 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict):
 
     with c_right:
         st.markdown("**How Money Moves Month by Month**")
-        if not trend_df.empty and len(trend_df) >= 2:
+        fig_trend = make_live_trend_figure(series["trend_points"], currency="₦")
+        if fig_trend is not None:
+            st.plotly_chart(fig_trend, use_container_width=True)
+        elif not trend_df.empty and len(trend_df) >= 2:
             st.line_chart(trend_df, height=300)
         else:
             st.info(
-                "Add a date or month column with at least two periods to see how money coming in and spending change over time."
+                "Add a date or month column with at least two periods to see how money coming in changes over time."
             )
 
 
 def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_adj: int):
-    """Renders a live chart comparing Current Numbers vs. the active What-If Scenario."""
+    """Renders a live interactive chart comparing Current Numbers vs. What-If Scenario."""
     base_rev = float(totals.get("total_revenue", 0.0) or 0.0)
     base_cost = float(totals.get("total_costs", 0.0) or 0.0)
     base_profit = float(totals.get("net_profit", 0.0) or 0.0)
@@ -336,16 +348,30 @@ def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_ad
     sim_cost = float(sim_res.get("costs", 0.0) or 0.0)
     sim_profit = float(sim_res.get("net_profit", 0.0) or 0.0)
 
-    comp_df = pd.DataFrame(
-        {
-            "Current File": [base_rev, base_cost, base_profit],
-            f"What-If (Rev {rev_adj:+d}%, Cost {cost_adj:+d}%)": [sim_rev, sim_cost, sim_profit],
-        },
-        index=["Money Coming In", "Total Spending", "Money Kept (Profit)"],
-    )
-
+    label = f"What-If (Money In {rev_adj:+d}%, Spending {cost_adj:+d}%)"
     st.markdown("**Live What-If Comparison Chart (Updates Immediately When You Move Sliders)**")
-    st.bar_chart(comp_df, height=320)
+
+    fig_wi = make_live_what_if_figure(
+        base_rev=base_rev,
+        base_cost=base_cost,
+        base_profit=base_profit,
+        sim_rev=sim_rev,
+        sim_cost=sim_cost,
+        sim_profit=sim_profit,
+        scenario_label=label,
+        currency="₦",
+    )
+    if fig_wi is not None:
+        st.plotly_chart(fig_wi, use_container_width=True)
+    else:
+        comp_df = pd.DataFrame(
+            {
+                "Current File": [base_rev, base_cost, base_profit],
+                label: [sim_rev, sim_cost, sim_profit],
+            },
+            index=["Money Coming In", "Total Spending", "Money Kept (Profit)"],
+        )
+        st.bar_chart(comp_df, height=320)
 
 
 def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: float, outliers: list) -> dict:
@@ -381,10 +407,7 @@ def request_ai_cfo_advisory(
     cash_on_hand: Optional[float] = None,
     deep_committee: bool = False,
 ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
-    """
-    Calls the backend /api/ai-advisory endpoint and returns (success, fallback_markdown, structured_dict).
-    Never exposes raw HTTP error codes like 429 to the end user.
-    """
+    """Calls the backend /api/ai-advisory endpoint and returns (success, fallback_markdown, structured_dict)."""
     backend_url = (
         get_config_value("BACKEND_URL")
         or get_config_value("BACKEND_API_URL")
@@ -460,7 +483,7 @@ def request_ai_cfo_advisory(
 
 
 def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_text: str):
-    """Renders structured CFO advisory cards cleanly in plain English, with fallback to plain text."""
+    """Renders structured CFO advisory cards cleanly in plain English."""
     if not structured:
         st.markdown(
             f"""
@@ -555,72 +578,50 @@ def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_te
 
 
 apply_finch_theme()
-
-# Initialize database connection
 db_connected = init_db()
 
-# Master Admin & Payment Gating Configuration
 MASTER_ADMIN_EMAIL = "oebube025@gmail.com"
-PAYMENT_GATEWAY_ENABLED = False  # Keep False until payment verification is active
-
-PLAN_PRICING = {
-    "pro": "₦14,999 / mo",
-    "enterprise": "₦99,000 / mo",
-}
+PAYMENT_GATEWAY_ENABLED = False
+PLAN_PRICING = {"pro": "₦14,999 / mo", "enterprise": "₦99,000 / mo"}
 
 
 def is_admin_account(db_email: str) -> bool:
-    """Checks only the database-backed account email against the master admin account."""
     clean_email = (db_email or "").strip().lower()
     return bool(clean_email) and clean_email == MASTER_ADMIN_EMAIL.lower()
 
 
 def resolve_user_tier_from_db(db_email: str, payment_verified: bool = False) -> str:
-    """
-    Syncs and resolves tier from the database account:
-    - Master admin account is automatically enterprise.
-    - Non-admin accounts remain on free unless payment is verified.
-    """
     clean_email = (db_email or "").strip().lower()
     if not clean_email:
         return "free"
-
     if is_admin_account(clean_email):
         if (get_user_tier(clean_email) or "").strip().lower() != "enterprise":
             update_user_tier(clean_email, "enterprise")
         return "enterprise"
-
     stored_tier = (get_user_tier(clean_email) or "free").strip().lower()
     if stored_tier in ("pro", "enterprise") and not (PAYMENT_GATEWAY_ENABLED and payment_verified):
         if stored_tier != "free":
             update_user_tier(clean_email, "free")
         return "free"
-
     return stored_tier if stored_tier in ("free", "pro", "enterprise") else "free"
 
 
 def render_payment_required_prompt(target_tier: str, user_email: str, is_master_admin: bool):
-    """
-    Requires payment for every non-admin account before upgrading tiers.
-    """
     clean_tier = (target_tier or "pro").strip().lower()
     price_label = PLAN_PRICING.get(clean_tier, "Custom")
-
     if is_master_admin:
         st.markdown(
             f"""
             <div class="finch-card-gold">
                 <span class="finch-badge-gold">MASTER ADMIN • ENTERPRISE ACTIVE</span>
                 <div class="finch-muted">
-                    Your database admin account is set to <strong style="color:{FINCH_GOLD};">ENTERPRISE</strong>
-                    with full access.
+                    Your database admin account is set to <strong style="color:{FINCH_GOLD};">ENTERPRISE</strong> with full access.
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
         return
-
     st.markdown(
         f"""
         <div class="finch-card-gold">
@@ -638,7 +639,6 @@ def render_payment_required_prompt(target_tier: str, user_email: str, is_master_
     )
 
 
-# Initialize Session State Machine
 if "nav_state" not in st.session_state:
     st.session_state.nav_state = "splash"
 if "authenticated" not in st.session_state:
@@ -652,7 +652,7 @@ if "upgrade_prompt_tier" not in st.session_state:
 if "last_advisory_bundle" not in st.session_state:
     st.session_state.last_advisory_bundle = None
 
-# --- 1. Cinematic Splash Screen State ---
+# --- 1. Splash ---
 if st.session_state.nav_state == "splash":
     render_intro_block(mode="splash")
     st.markdown("<br>", unsafe_allow_html=True)
@@ -663,40 +663,27 @@ if st.session_state.nav_state == "splash":
             st.rerun()
     st.stop()
 
-# --- 2A. Dedicated Forgot Password Page State ---
+# --- 2A. Forgot Password ---
 if not st.session_state.authenticated and st.session_state.nav_state == "forgot_password":
     render_intro_block(mode="banner")
-
     st.markdown(
         f"""
         <div class="finch-card">
             <span class="finch-badge-gold">ACCOUNT RECOVERY</span>
             <h2 style="margin:0.2rem 0 0.35rem 0;">Reset Your FINCH Password</h2>
-            <div class="finch-muted">
-                Verify your account details, create a new password, and confirm it. Your updated
-                password hash is saved to the database immediately.
-            </div>
+            <div class="finch-muted">Verify your account details and set a new password.</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-
     if not db_connected:
-        render_friendly_error(
-            "DATABASE OFFLINE",
-            "Database Connection Unavailable",
-            "Password reset requires a live database connection. Please check your database configuration and try again."
-        )
+        render_friendly_error("DATABASE OFFLINE", "Database Connection Unavailable", "Password reset requires a live database connection.")
 
     reset_lookup = st.text_input("Registered Username or Business Email", key="fp_lookup")
     reset_tier = st.selectbox(
         "Confirm Account Tier",
         options=["free", "pro", "enterprise"],
-        format_func=lambda x: {
-            "free": "Free Tier",
-            "pro": "Pro Tier",
-            "enterprise": "Enterprise Tier"
-        }[x],
+        format_func=lambda x: {"free": "Free Tier", "pro": "Pro Tier", "enterprise": "Enterprise Tier"}[x],
         key="fp_tier",
     )
     new_pw = st.text_input("Create New Password", type="password", key="fp_new_pass")
@@ -717,59 +704,48 @@ if not st.session_state.authenticated and st.session_state.nav_state == "forgot_
                     st.success(msg)
                 else:
                     st.error(msg)
-
     with col_back:
         if st.button("⬅️ Back to Sign In", use_container_width=True):
             st.session_state.nav_state = "auth"
             st.rerun()
-
     st.stop()
 
-# --- 2B. Authentication & Tier Selection Portal State ---
+# --- 2B. Auth Portal ---
 if not st.session_state.authenticated:
     render_intro_block(mode="banner")
-
     st.markdown(
         f"""
         <div class="finch-card">
             <span class="finch-badge-teal">EXECUTIVE FINANCIAL SUITE</span>
             <h2 style="margin:0.2rem 0 0.3rem 0;">Welcome to <span class="finch-gold-text">FINCH</span></h2>
             <div class="finch-muted">
-                Spreadsheet diagnostics, plain-English CFO audit briefs, what-if scenario modeling, and executive
-                slide decks in one focused workspace.
+                Plain-English CFO audit briefs, live reactive charts, what-if scenario modeling, and presentation slide decks.
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-
     if not db_connected:
-        render_friendly_error(
-            "DATABASE OFFLINE",
-            "Database Connection Unavailable",
-            "Sign-in, registration, and password reset require a live database connection."
-        )
+        render_friendly_error("DATABASE OFFLINE", "Database Connection Unavailable", "Sign-in and registration require a live database connection.")
 
     tab_login, tab_signup = st.tabs(["🔑 Sign In", "📝 Create Account & Choose Tier"])
-
     with tab_login:
         st.subheader("Sign In to Your Workspace")
         login_input = st.text_input("Username or Email", key="login_user")
         login_pass = st.text_input("Password", type="password", key="login_pass")
-
         col_login_btn, col_forgot_btn = st.columns([1.2, 1])
         with col_login_btn:
             if st.button("Sign In", type="primary", use_container_width=True):
                 if not login_input or not login_pass:
                     st.error("Please provide both username/email and password.")
                 elif not db_connected:
-                    st.error("Database connection is unavailable. Please try again once connected.")
+                    st.error("Database connection is unavailable.")
                 else:
                     verified_user = verify_user(login_input, login_pass)
                     if verified_user:
                         db_email = get_user_email(verified_user)
                         if not db_email:
-                            st.error("Could not load your account email from the database. Please contact support.")
+                            st.error("Could not load your account email from the database.")
                         else:
                             resolve_user_tier_from_db(db_email)
                             st.session_state.authenticated = True
@@ -777,11 +753,9 @@ if not st.session_state.authenticated:
                             st.session_state.user_email = db_email
                             st.session_state.nav_state = "app"
                             st.session_state.upgrade_prompt_tier = None
-                            st.success(f"Welcome back, {verified_user}!")
                             st.rerun()
                     else:
-                        st.error("Invalid credentials. Please check your username/email or password.")
-
+                        st.error("Invalid credentials.")
         with col_forgot_btn:
             if st.button("Forgot Password", use_container_width=True):
                 st.session_state.nav_state = "forgot_password"
@@ -792,53 +766,40 @@ if not st.session_state.authenticated:
         new_user = st.text_input("Choose Username", key="signup_user")
         new_email = st.text_input("Business Email", key="signup_email")
         new_pass = st.text_input("Choose Password", type="password", key="signup_pass")
-
         selected_tier = st.selectbox(
             "Select Subscription Tier",
             options=["free", "pro", "enterprise"],
             format_func=lambda x: {
                 "free": "Free Tier (₦0 / mo) - 5 analyses/day",
                 "pro": "Pro Tier (₦14,999 / mo) - Payment required to activate",
-                "enterprise": "Enterprise Tier (₦99,000 / mo) - Payment required to activate"
+                "enterprise": "Enterprise Tier (₦99,000 / mo) - Payment required to activate",
             }[x],
         )
-
-        st.caption("All new non-admin accounts start on the Free Tier until subscription payment is completed.")
-
         if st.button("Register Account", type="primary"):
             if not new_user or not new_email or not new_pass:
-                st.error("All fields are required to register.")
+                st.error("All fields are required.")
             elif "@" not in new_email:
                 st.error("Please enter a valid email address.")
             elif not db_connected:
-                st.error("Database connection is unavailable. Please try again once connected.")
+                st.error("Database connection is unavailable.")
             else:
                 assigned_tier = "enterprise" if is_admin_account(new_email) else "free"
-                success = create_user(new_user, new_email, new_pass, tier=assigned_tier)
-                if success:
-                    if selected_tier in ["pro", "enterprise"] and not is_admin_account(new_email):
-                        st.success(
-                            "Account created on the **Free Tier**! "
-                            f"Upgrading to **{selected_tier.upper()}** requires payment before activation."
-                        )
-                    else:
-                        st.success("Account created successfully! You can now sign in using the 'Sign In' tab.")
+                if create_user(new_user, new_email, new_pass, tier=assigned_tier):
+                    st.success("Account created! You can now sign in.")
                 else:
-                    st.error("Registration failed. Username or email may already be taken, or the database is unreachable.")
+                    st.error("Registration failed. Username or email may already exist.")
 
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("⬅️ Back to Welcome Splash"):
         st.session_state.nav_state = "splash"
         st.rerun()
-
     st.stop()
 
-# --- 3. Authenticated Dashboard Experience ---
+# --- 3. Authenticated Workspace ---
 user_email = st.session_state.user_email
 is_master_admin = is_admin_account(user_email)
 user_tier = resolve_user_tier_from_db(user_email)
 
-# Sidebar Workspace Controls
 with st.sidebar:
     st.markdown("### <span class='finch-gold-text'>FINCH</span> Workspace", unsafe_allow_html=True)
     st.markdown(
@@ -869,13 +830,8 @@ with st.sidebar:
         with col_e:
             if st.button("Upgrade to Enterprise", use_container_width=True):
                 st.session_state.upgrade_prompt_tier = "enterprise"
-
         if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
-            render_payment_required_prompt(
-                st.session_state.upgrade_prompt_tier,
-                user_email,
-                is_master_admin,
-            )
+            render_payment_required_prompt(st.session_state.upgrade_prompt_tier, user_email, is_master_admin)
 
     if st.button("🔒 Sign Out", use_container_width=True):
         st.session_state.authenticated = False
@@ -890,7 +846,6 @@ with st.sidebar:
     st.markdown("### 📂 Upload Spreadsheet")
     uploaded_file = st.file_uploader("Upload CSV or Excel file", type=["csv", "xlsx", "xls"])
 
-# Main Dashboard View
 st.markdown(
     f"""
     <div class="finch-card">
@@ -899,8 +854,8 @@ st.markdown(
             <span class="finch-gold-text">FINCH</span> Executive Financial Intelligence
         </h1>
         <div class="finch-muted">
-            Step 1: Generate your plain-English CFO audit brief and live charts. Step 2: Test what-if scenarios
-            and build your presentation deck when you're ready to present.
+            Start with your <strong>CFO Audit Brief & Live Charts</strong> first, then test <strong>What-If Scenarios</strong>
+            and export your <strong>PowerPoint Deck</strong>.
         </div>
     </div>
     """,
@@ -915,28 +870,20 @@ if not uploaded_file:
             <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1.05rem; margin-bottom:0.25rem;">
                 Upload a Financial Spreadsheet to Begin
             </div>
-            <div class="finch-muted">
-                Use the file uploader in the sidebar to load a <code>.csv</code> or <code>.xlsx</code> file
-                and start with your CFO audit brief.
-            </div>
+            <div class="finch-muted">Upload a <code>.csv</code> or <code>.xlsx</code> file in the sidebar to start.</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
     st.stop()
 
-# Load and process data
 try:
     if uploaded_file.name.endswith(".csv"):
         df = pd.read_csv(uploaded_file)
     else:
         df = pd.read_excel(uploaded_file)
 except Exception as e:
-    render_friendly_error(
-        "FILE READ ISSUE",
-        "Could Not Read Your Spreadsheet",
-        f"Please check that your file is a valid CSV or Excel spreadsheet. ({e})"
-    )
+    render_friendly_error("FILE READ ISSUE", "Could Not Read Your Spreadsheet", f"Check that your file is valid. ({e})")
     st.stop()
 
 cleaned_df = clean_data(df)
@@ -944,7 +891,6 @@ totals = extract_kpis(cleaned_df)
 health_score = generate_health_score(cleaned_df)
 outliers = detect_outliers(cleaned_df)
 
-# Navigation Tabs: Audit Brief first, then What-If Scenarios & Presentation Deck, then History
 tab_audit, tab_deck_whatif, tab_history = st.tabs([
     "📊 1. CFO Audit Brief & Live Charts",
     "📈 2. What-If Scenarios & PowerPoint Deck",
@@ -954,8 +900,8 @@ tab_audit, tab_deck_whatif, tab_history = st.tabs([
 with tab_audit:
     st.header("Plain-English Financial Audit Brief")
     st.caption(
-        "Revenue = money coming in from sales/clients • Net Profit = money left over after spending • "
-        "Profit Margin = share of every naira kept as profit • Health Score = how clean and complete your file is."
+        "Money Coming In = revenue/sales • Money Left Over = net profit after expenses • "
+        "Share Kept = profit margin • Health Score = data completeness & cleanliness."
     )
 
     col1, col2, col3, col4 = st.columns(4)
@@ -974,43 +920,21 @@ with tab_audit:
             min_value=0.0,
             value=0.0,
             step=10000.0,
-            help="Enter how much cash you currently have if you want runway (how many months cash lasts) checked.",
+            help="Optional: enter cash on hand to check how long your cash lasts.",
         )
     with opt_c2:
-        deep_committee = st.checkbox(
-            "3-Pass CFO Committee Review (uses 3x AI calls)",
-            value=False,
-            help="Off by default to save free-tier AI calls.",
-        )
+        deep_committee = st.checkbox("3-Pass CFO Committee Review (uses 3x AI calls)", value=False)
 
     cash_to_send: Optional[float] = float(cash_input) if cash_input > 0 else None
 
     if st.button("🚀 Generate Detailed Plain-English CFO Brief", type="primary"):
         if not is_master_admin and user_tier == "free":
-            allowed = check_and_increment_daily_usage(user_email, user_tier)
-            if not allowed:
+            if not check_and_increment_daily_usage(user_email, user_tier):
                 render_friendly_error(
                     "DAILY LIMIT REACHED",
                     "Daily Free Limit Reached",
-                    "You have used all 5 free analyses for today. Upgrade to Pro (₦14,999/mo) or Enterprise (₦99,000/mo) for unlimited uploads, or come back tomorrow for 5 fresh free uses."
+                    "You have used all 5 free analyses for today. Upgrade to Pro (₦14,999/mo) or Enterprise (₦99,000/mo) for unlimited uploads.",
                 )
-
-                with st.expander("⭐ Upgrade Your Account", expanded=True):
-                    st.write("Unlock unlimited executive insights, scenario modeling, and full PowerPoint deck generators.")
-                    c1, c2 = st.columns(2)
-                    with c1:
-                        if st.button("Select Pro (₦14,999/mo)", use_container_width=True):
-                            st.session_state.upgrade_prompt_tier = "pro"
-                    with c2:
-                        if st.button("Select Enterprise (₦99,000/mo)", use_container_width=True):
-                            st.session_state.upgrade_prompt_tier = "enterprise"
-
-                    if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
-                        render_payment_required_prompt(
-                            st.session_state.upgrade_prompt_tier,
-                            user_email,
-                            is_master_admin,
-                        )
                 st.stop()
 
         with st.spinner("Crunching your numbers and writing your plain-English CFO audit brief..."):
@@ -1035,11 +959,7 @@ with tab_audit:
                 save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, result_text)
             else:
                 st.session_state.last_advisory_bundle = None
-                render_friendly_error(
-                    "ADVISORY NOTICE",
-                    "AI CFO Advisory Could Not Be Completed",
-                    result_text,
-                )
+                render_friendly_error("ADVISORY NOTICE", "AI CFO Advisory Could Not Be Completed", result_text)
 
     bundle = st.session_state.get("last_advisory_bundle")
     if isinstance(bundle, dict) and bundle.get("file_name") == uploaded_file.name:
@@ -1047,9 +967,7 @@ with tab_audit:
 
 with tab_deck_whatif:
     st.header("What-If Scenarios & Presentation Deck Builder")
-    st.write(
-        "Once your audit brief is ready, test 'what if' changes to money coming in and spending here—with a live chart—before building your presentation slides."
-    )
+    st.write("Adjust 'what if' changes to money coming in and spending—with a live chart—before generating your PowerPoint deck.")
 
     s_col1, s_col2 = st.columns(2)
     with s_col1:
@@ -1070,11 +988,8 @@ with tab_deck_whatif:
     st.subheader("Export PowerPoint Presentation (.pptx)")
 
     if is_master_admin or user_tier in ["pro", "enterprise"]:
-        st.write(
-            "Generates a 12-slide presentation in plain English with static charts and your active what-if scenario."
-        )
         if st.button("Generate & Download Executive PPTX", type="primary"):
-            with st.spinner("Building PowerPoint presentation with charts and scenario numbers..."):
+            with st.spinner("Building PowerPoint presentation with static claymorphic charts..."):
                 bundle = st.session_state.get("last_advisory_bundle") or {}
                 structured = bundle.get("structured") if bundle.get("file_name") == uploaded_file.name else {}
                 series = extract_live_chart_series(cleaned_df)
@@ -1100,18 +1015,14 @@ with tab_deck_whatif:
                     "structured_advisory": structured or {},
                     "slide_talking_points": (structured or {}).get("slide_talking_points") or [],
                     "active_what_if": {
-                        "label": f"Custom What-If (Money In {rev_adj:+d}%, Spending {cost_adj:+d}%)",
+                        "label": f"What-If (Money In {rev_adj:+d}%, Spending {cost_adj:+d}%)",
                         "rev": sim_res.get("revenue", 0.0),
                         "cost": sim_res.get("costs", 0.0),
                         "profit": sim_res.get("net_profit", 0.0),
                         "margin": sim_res.get("profit_margin", 0.0),
                     },
                 }
-                deck_bytes = create_executive_deck(
-                    facts_payload,
-                    currency="₦",
-                    filename=uploaded_file.name,
-                )
+                deck_bytes = create_executive_deck(facts_payload, currency="₦", filename=uploaded_file.name)
                 st.download_button(
                     label="📥 Download .pptx Deck",
                     data=deck_bytes,
@@ -1119,35 +1030,7 @@ with tab_deck_whatif:
                     mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 )
     else:
-        st.markdown(
-            f"""
-            <div class="finch-card-gold">
-                <span class="finch-badge-gold">PRO & ENTERPRISE FEATURE</span>
-                <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.25rem;">
-                    Executive PPTX Deck Generator Is Locked on the Free Tier
-                </div>
-                <div class="finch-muted">
-                    Payment is required to upgrade to <strong>Pro (₦14,999/mo)</strong> or <strong>Enterprise (₦99,000/mo)</strong>
-                    and unlock PowerPoint presentation exports.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        c_pro, c_ent = st.columns(2)
-        with c_pro:
-            if st.button("Upgrade to Pro (₦14,999/mo)", use_container_width=True):
-                st.session_state.upgrade_prompt_tier = "pro"
-        with c_ent:
-            if st.button("Upgrade to Enterprise (₦99,000/mo)", use_container_width=True):
-                st.session_state.upgrade_prompt_tier = "enterprise"
-
-        if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
-            render_payment_required_prompt(
-                st.session_state.upgrade_prompt_tier,
-                user_email,
-                is_master_admin,
-            )
+        render_payment_required_prompt("pro", user_email, is_master_admin)
 
 with tab_history:
     st.header("Past Audit History")
