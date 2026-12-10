@@ -2,22 +2,32 @@
 App1.py - FINCH Spreadsheet Analyzer & Executive CFO Suite (Full Cinematic Splash & Phase 4 Backend)
 """
 import os
+from datetime import datetime
+from typing import Any, Dict, Optional
+
+import numpy as np
+import pandas as pd
 import requests
 import streamlit as st
-import pandas as pd
-import numpy as np
-from datetime import datetime
 
 # Import modular backend functions
-from analysis import clean_data, extract_kpis, generate_health_score, detect_outliers
-from simulator import run_simulation
+from analysis import clean_data, detect_outliers, extract_kpis, generate_health_score
+from database import (
+    check_and_increment_daily_usage,
+    create_user,
+    get_user_email,
+    get_user_tier,
+    init_db,
+    load_scenarios_db,
+    load_user_history_db,
+    reset_user_password,
+    save_audit_history_db,
+    update_user_tier,
+    verify_user,
+)
 from deck_builder import create_executive_deck
 from finch_intro import show_finch_intro
-from database import (
-    init_db, create_user, verify_user, reset_user_password, get_user_email,
-    save_audit_history_db, load_user_history_db, load_scenarios_db,
-    get_user_tier, update_user_tier, check_and_increment_daily_usage
-)
+from simulator import run_simulation
 
 # FINCH Palette with #0B0F19 background
 FINCH_BG = "#0B0F19"
@@ -30,7 +40,7 @@ st.set_page_config(
     page_title="FINCH | Executive Financial Intelligence",
     page_icon="🦅",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
 
@@ -216,7 +226,7 @@ def render_friendly_error(badge_label: str, headline: str, description: str):
 
 
 def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: float, outliers: list) -> dict:
-    """Builds a clean summary payload for the AI CFO backend."""
+    """Builds a clean summary payload (including trend & concentration when available) for the AI CFO backend."""
     cat_breakdown = {}
     num_cols = cleaned_df.select_dtypes(include=[np.number]).columns.tolist()
     for col in cleaned_df.columns:
@@ -226,6 +236,21 @@ def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: f
                 grouped = cleaned_df.groupby(col, dropna=True)[num_cols[0]].sum().sort_values(ascending=False)
                 cat_breakdown = {str(k): float(v) for k, v in grouped.head(15).items()}
                 break
+
+    trend_points = []
+    date_cols = [
+        c for c in cleaned_df.columns
+        if any(tok in c.lower() for tok in ("date", "month", "period", "week", "year"))
+    ]
+    if date_cols and num_cols:
+        parsed_dates = pd.to_datetime(cleaned_df[date_cols[0]], errors="coerce")
+        if parsed_dates.notna().sum() >= 2:
+            t_df = cleaned_df.assign(_period=parsed_dates.dt.to_period("M").astype(str)).dropna(subset=["_period"])
+            t_grouped = t_df.groupby("_period")[num_cols[0]].sum().sort_index()
+            trend_points = [
+                {"period": str(idx), "value": float(val)}
+                for idx, val in t_grouped.tail(12).items()
+            ]
 
     return {
         "metadata": {
@@ -243,15 +268,22 @@ def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: f
             "cost_known": bool(float(totals.get("total_costs", 0.0) or 0.0) > 0),
         },
         "revenue_by_category": cat_breakdown,
-        "trend": {"points": []},
+        "trend": {"points": trend_points},
         "anomalies": outliers[:5],
         "warnings": [],
     }
 
 
-def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios: list, currency: str = "₦") -> tuple[bool, str]:
+def request_ai_cfo_advisory(
+    user_id: str,
+    verified_stats: dict,
+    saved_scenarios: list,
+    currency: str = "₦",
+    cash_on_hand: Optional[float] = None,
+    deep_committee: bool = False,
+) -> tuple[bool, str, Optional[Dict[str, Any]]]:
     """
-    Calls the backend /api/ai-advisory endpoint and returns (success, message_or_advisory).
+    Calls the backend /api/ai-advisory endpoint and returns (success, fallback_markdown, structured_dict).
     Never exposes raw HTTP error codes like 429 to the end user.
     """
     backend_url = (
@@ -264,7 +296,8 @@ def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios:
     if not backend_url or not api_key:
         return (
             False,
-            "The AI CFO backend service is not connected yet. Please configure BACKEND_URL and BACKEND_SECRET_KEY in your environment settings and try again."
+            "The AI CFO backend service is not connected yet. Please configure BACKEND_URL and BACKEND_SECRET_KEY in your environment settings and try again.",
+            None,
         )
 
     endpoint = f"{backend_url}/api/ai-advisory"
@@ -277,44 +310,148 @@ def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios:
         "verified_stats": verified_stats,
         "saved_scenarios": saved_scenarios or [],
         "currency": currency,
+        "cash_on_hand": cash_on_hand,
+        "deep_committee": bool(deep_committee),
     }
 
     try:
-        resp = requests.post(endpoint, json=payload, headers=headers, timeout=45)
+        resp = requests.post(endpoint, json=payload, headers=headers, timeout=60)
         if resp.status_code == 200:
             data = resp.json() if resp.content else {}
+            structured = data.get("structured_advisory") if isinstance(data.get("structured_advisory"), dict) else None
             advisory = (data.get("advisory") or "").strip()
-            if advisory:
-                return True, advisory
-            return False, "The AI CFO backend returned an empty report. Please try running the audit again."
+            if structured or advisory:
+                return True, advisory, structured
+            return False, "The AI CFO backend returned an empty report. Please try running the audit again.", None
         if resp.status_code == 429:
             return (
                 False,
-                "You have reached the current AI advisory request limit for this period. Please wait a little while before requesting another report."
+                "You have reached the current AI advisory request limit for this period. Please wait a little while before requesting another report.",
+                None,
             )
         if resp.status_code == 413:
             return (
                 False,
-                "Your dataset summary is too large for a single AI advisory request. Try uploading a smaller file or fewer rows."
+                "Your dataset summary is too large for a single AI advisory request. Try uploading a smaller file or fewer rows.",
+                None,
             )
         return (
             False,
-            "We could not generate the AI CFO advisory right now due to a temporary backend service issue. Please try again shortly."
+            "We could not generate the AI CFO advisory right now due to a temporary backend service issue. Please try again shortly.",
+            None,
         )
     except requests.Timeout:
         return (
             False,
-            "The AI CFO backend took too long to respond. Please try again in a moment."
+            "The AI CFO backend took too long to respond. Please try again in a moment.",
+            None,
         )
     except requests.RequestException:
         return (
             False,
-            "Unable to reach the AI CFO backend service right now. Please confirm your backend URL is running and try again."
+            "Unable to reach the AI CFO backend service right now. Please confirm your backend URL is running and try again.",
+            None,
         )
     except Exception:
         return (
             False,
-            "Something went wrong while generating your AI CFO advisory. Please try again."
+            "Something went wrong while generating your AI CFO advisory. Please try again.",
+            None,
+        )
+
+
+def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_text: str):
+    """Renders structured CFO advisory cards cleanly, with fallback to plain advisory text."""
+    if not structured:
+        st.markdown(
+            f"""
+            <div class="finch-card">
+                <span class="finch-badge-teal">CFO ADVISORY BRIEF</span>
+                <div class="finch-muted">{fallback_text}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return
+
+    verdict = structured.get("executive_verdict") or ""
+    diagnosis = structured.get("margin_and_cash_diagnosis") or ""
+    anomalies = structured.get("anomalies_and_red_flags") or []
+    plan = structured.get("action_plan_30_60_90") or {}
+    slides = structured.get("slide_talking_points") or []
+    missing_flags = structured.get("missing_data_flags") or []
+
+    st.markdown(
+        f"""
+        <div class="finch-card">
+            <span class="finch-badge-teal">EXECUTIVE VERDICT</span>
+            <div class="finch-muted">{verdict}</div>
+        </div>
+        <div class="finch-card">
+            <span class="finch-badge-gold">MARGIN & CASH DIAGNOSIS</span>
+            <div class="finch-muted">{diagnosis}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if anomalies:
+        bullets = "".join(f"<li>{item}</li>" for item in anomalies)
+        st.markdown(
+            f"""
+            <div class="finch-card-gold">
+                <span class="finch-badge-gold">ANOMALIES & RED FLAGS</span>
+                <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{bullets}</ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    c30, c60, c90 = st.columns(3)
+    for col, title, key in [
+        (c30, "30-DAY PLAN", "days_30"),
+        (c60, "60-DAY PLAN", "days_60"),
+        (c90, "90-DAY PLAN", "days_90"),
+    ]:
+        items = plan.get(key) or []
+        lis = "".join(f"<li>{x}</li>" for x in items) if items else "<li>No specific items listed.</li>"
+        with col:
+            st.markdown(
+                f"""
+                <div class="finch-card">
+                    <span class="finch-badge-teal">{title}</span>
+                    <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{lis}</ul>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    if slides:
+        slide_rows = "".join(
+            f"<li><strong>{s.get('slide_title', 'Slide')}:</strong> {s.get('key_takeaway', '')}</li>"
+            for s in slides if isinstance(s, dict)
+        )
+        if slide_rows:
+            st.markdown(
+                f"""
+                <div class="finch-card">
+                    <span class="finch-badge-teal">BOARD & DECK TALKING POINTS</span>
+                    <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{slide_rows}</ul>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    if missing_flags:
+        mf_bullets = "".join(f"<li>{m}</li>" for m in missing_flags)
+        st.markdown(
+            f"""
+            <div class="finch-card-gold">
+                <span class="finch-badge-gold">MISSING DATA FLAGS</span>
+                <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{mf_bullets}</ul>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
 
 
@@ -413,6 +550,8 @@ if "user_email" not in st.session_state:
     st.session_state.user_email = ""
 if "upgrade_prompt_tier" not in st.session_state:
     st.session_state.upgrade_prompt_tier = None
+if "last_advisory_bundle" not in st.session_state:
+    st.session_state.last_advisory_bundle = None
 
 # --- 1. Cinematic Splash Screen State ---
 if st.session_state.nav_state == "splash":
@@ -459,7 +598,7 @@ if not st.session_state.authenticated and st.session_state.nav_state == "forgot_
             "pro": "Pro Tier",
             "enterprise": "Enterprise Tier"
         }[x],
-        key="fp_tier"
+        key="fp_tier",
     )
     new_pw = st.text_input("Create New Password", type="password", key="fp_new_pass")
     confirm_pw = st.text_input("Confirm New Password", type="password", key="fp_confirm_pass")
@@ -562,7 +701,7 @@ if not st.session_state.authenticated:
                 "free": "Free Tier (₦0 / mo) - 5 analyses/day",
                 "pro": "Pro Tier (₦14,999 / mo) - Payment required to activate",
                 "enterprise": "Enterprise Tier (₦99,000 / mo) - Payment required to activate"
-            }[x]
+            }[x],
         )
 
         st.caption("All new non-admin accounts start on the Free Tier until subscription payment is completed.")
@@ -644,6 +783,7 @@ with st.sidebar:
         st.session_state.username = ""
         st.session_state.user_email = ""
         st.session_state.upgrade_prompt_tier = None
+        st.session_state.last_advisory_bundle = None
         st.session_state.nav_state = "splash"
         st.rerun()
 
@@ -688,7 +828,7 @@ if not uploaded_file:
 
 # Load and process data
 try:
-    if uploaded_file.name.endswith('.csv'):
+    if uploaded_file.name.endswith(".csv"):
         df = pd.read_csv(uploaded_file)
     else:
         df = pd.read_excel(uploaded_file)
@@ -710,7 +850,7 @@ tab_audit, tab_simulator, tab_deck, tab_history = st.tabs([
     "📊 Financial Audit & AI Advisor",
     "🧮 What-If Simulator",
     "📈 Executive PPTX Deck",
-    "📜 Audit History"
+    "📜 Audit History",
 ])
 
 with tab_audit:
@@ -721,6 +861,24 @@ with tab_audit:
     col2.metric("Net Profit", f"₦{totals.get('net_profit', 0):,.2f}")
     col3.metric("Profit Margin", f"{totals.get('profit_margin', 0):.2f}%")
     col4.metric("Health Score", f"{health_score}/100")
+
+    opt_c1, opt_c2 = st.columns([1.4, 1.6])
+    with opt_c1:
+        cash_input = st.number_input(
+            "Optional Cash on Hand (₦) for Runway",
+            min_value=0.0,
+            value=0.0,
+            step=10000.0,
+            help="Leave at 0 if cash balance is not tracked; missing cash is explicitly flagged.",
+        )
+    with opt_c2:
+        deep_committee = st.checkbox(
+            "Deep 3-Pass CFO Committee Mode (uses 3x API calls)",
+            value=False,
+            help="Off by default to stay well inside free/trial API call limits.",
+        )
+
+    cash_to_send: Optional[float] = float(cash_input) if cash_input > 0 else None
 
     st.markdown("---")
 
@@ -752,33 +910,36 @@ with tab_audit:
                         )
                 st.stop()
 
-        with st.spinner("Analyzing spreadsheet data and generating fractional CFO brief..."):
+        with st.spinner("Computing deterministic KPIs and generating fractional CFO brief..."):
             verified_stats = build_verified_stats(cleaned_df, totals, health_score, outliers)
             saved_scenarios = load_scenarios_db(st.session_state.username, uploaded_file.name)
-            ok, result_text = request_ai_cfo_advisory(
+            ok, result_text, structured_data = request_ai_cfo_advisory(
                 user_id=user_email or st.session_state.username,
                 verified_stats=verified_stats,
                 saved_scenarios=saved_scenarios,
                 currency="₦",
+                cash_on_hand=cash_to_send,
+                deep_committee=deep_committee,
             )
             if ok:
+                st.session_state.last_advisory_bundle = {
+                    "file_name": uploaded_file.name,
+                    "fallback_text": result_text,
+                    "structured": structured_data,
+                }
                 st.success("Audit complete!")
-                st.markdown(
-                    f"""
-                    <div class="finch-card">
-                        <span class="finch-badge-teal">CFO ADVISORY BRIEF</span>
-                        <div class="finch-muted">{result_text}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
                 save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, result_text)
             else:
+                st.session_state.last_advisory_bundle = None
                 render_friendly_error(
                     "ADVISORY NOTICE",
                     "AI CFO Advisory Could Not Be Completed",
-                    result_text
+                    result_text,
                 )
+
+    bundle = st.session_state.get("last_advisory_bundle")
+    if isinstance(bundle, dict) and bundle.get("file_name") == uploaded_file.name:
+        render_structured_advisory(bundle.get("structured"), bundle.get("fallback_text") or "")
 
 with tab_simulator:
     st.header("What-If Scenario Simulator")
@@ -801,6 +962,8 @@ with tab_deck:
         st.write("Generate a board-ready executive presentation deck complete with native charts and metrics.")
         if st.button("Generate & Download Executive PPTX"):
             with st.spinner("Building executive presentation..."):
+                bundle = st.session_state.get("last_advisory_bundle") or {}
+                structured = bundle.get("structured") if bundle.get("file_name") == uploaded_file.name else {}
                 facts_payload = {
                     "totals": {
                         "total_revenue": totals.get("total_revenue", 0.0),
@@ -815,6 +978,7 @@ with tab_deck:
                     },
                     "revenue_by_category": {},
                     "trend": {"points": []},
+                    "slide_talking_points": (structured or {}).get("slide_talking_points") or [],
                 }
                 deck_bytes = create_executive_deck(
                     facts_payload,
@@ -825,7 +989,7 @@ with tab_deck:
                     label="📥 Download .pptx Deck",
                     data=deck_bytes,
                     file_name=f"FINCH_Executive_Deck_{datetime.now().strftime('%Y%m%d')}.pptx",
-                    mime="application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                    mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 )
     else:
         st.markdown(
