@@ -926,6 +926,7 @@ with tab_audit:
                     "file_name": uploaded_file.name,
                     "fallback_text": result_text,
                     "structured": structured_data,
+                    "cash_on_hand": cash_to_send,
                 }
                 st.success("Audit complete!")
                 save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, result_text)
@@ -970,14 +971,20 @@ with tab_deck:
                         "total_costs": totals.get("total_costs", 0.0),
                         "net_profit": totals.get("net_profit", 0.0),
                         "profit_margin": totals.get("profit_margin", 0.0),
-                        "cost_known": True,
+                        "cost_known": bool(float(totals.get("total_costs", 0.0) or 0.0) > 0),
                     },
                     "metadata": {
                         "data_health_index": int(round(health_score)),
                         "total_rows": int(len(cleaned_df)),
+                        "missing_cells": int(cleaned_df.isna().sum().sum()) if not cleaned_df.empty else 0,
+                        "duplicate_rows": int(cleaned_df.duplicated().sum()) if not cleaned_df.empty else 0,
+                        "anomaly_count": int(len(outliers)),
                     },
                     "revenue_by_category": {},
                     "trend": {"points": []},
+                    "anomalies": outliers[:5],
+                    "cash_on_hand": bundle.get("cash_on_hand") if bundle.get("file_name") == uploaded_file.name else None,
+                    "structured_advisory": structured or {},
                     "slide_talking_points": (structured or {}).get("slide_talking_points") or [],
                 }
                 deck_bytes = create_executive_deck(
