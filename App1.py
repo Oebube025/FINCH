@@ -3,7 +3,7 @@ App1.py - FINCH Spreadsheet Analyzer & Executive CFO Suite (Full Cinematic Splas
 """
 import os
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -225,33 +225,132 @@ def render_friendly_error(badge_label: str, headline: str, description: str):
     )
 
 
-def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: float, outliers: list) -> dict:
-    """Builds a clean summary payload (including trend & concentration when available) for the AI CFO backend."""
-    cat_breakdown = {}
+def extract_live_chart_series(cleaned_df: pd.DataFrame) -> Dict[str, Any]:
+    """Extracts live category and time-period series directly from the cleaned DataFrame."""
     num_cols = cleaned_df.select_dtypes(include=[np.number]).columns.tolist()
+    rev_col = next((c for c in num_cols if "rev" in c.lower() or "sale" in c.lower() or "inflow" in c.lower()), None)
+    cost_col = next((c for c in num_cols if "cost" in c.lower() or "exp" in c.lower() or "spend" in c.lower()), None)
+    profit_col = next((c for c in num_cols if "profit" in c.lower() or "net" in c.lower()), None)
+
+    primary_val_col = rev_col or (num_cols[0] if num_cols else None)
+
+    cat_df = pd.DataFrame()
+    cat_col_name: Optional[str] = None
     for col in cleaned_df.columns:
         if cleaned_df[col].dtype == object:
             nunique = cleaned_df[col].nunique(dropna=True)
-            if 1 < nunique <= 15 and num_cols:
-                grouped = cleaned_df.groupby(col, dropna=True)[num_cols[0]].sum().sort_values(ascending=False)
-                cat_breakdown = {str(k): float(v) for k, v in grouped.head(15).items()}
+            if 1 < nunique <= 20 and primary_val_col:
+                cat_col_name = col
+                agg_cols = [c for c in [rev_col, cost_col, profit_col] if c and c != cat_col_name]
+                if not agg_cols:
+                    agg_cols = [primary_val_col]
+                grouped = cleaned_df.groupby(col, dropna=True)[agg_cols].sum()
+                sort_col = rev_col if rev_col in grouped.columns else grouped.columns[0]
+                cat_df = grouped.sort_values(by=sort_col, ascending=False).head(10)
                 break
 
-    trend_points = []
+    trend_df = pd.DataFrame()
+    trend_points: List[Dict[str, Any]] = []
     date_cols = [
         c for c in cleaned_df.columns
         if any(tok in c.lower() for tok in ("date", "month", "period", "week", "year"))
     ]
-    if date_cols and num_cols:
+    if date_cols and primary_val_col:
         parsed_dates = pd.to_datetime(cleaned_df[date_cols[0]], errors="coerce")
         if parsed_dates.notna().sum() >= 2:
             t_df = cleaned_df.assign(_period=parsed_dates.dt.to_period("M").astype(str)).dropna(subset=["_period"])
-            t_grouped = t_df.groupby("_period")[num_cols[0]].sum().sort_index()
+            agg_cols = [c for c in [rev_col, cost_col, profit_col] if c]
+            if not agg_cols:
+                agg_cols = [primary_val_col]
+            t_grouped = t_df.groupby("_period")[agg_cols].sum().sort_index().tail(12)
+            trend_df = t_grouped
+            metric_for_trend = rev_col if rev_col in t_grouped.columns else t_grouped.columns[0]
             trend_points = [
                 {"period": str(idx), "value": float(val)}
-                for idx, val in t_grouped.tail(12).items()
+                for idx, val in t_grouped[metric_for_trend].items()
             ]
 
+    rev_by_cat: Dict[str, float] = {}
+    if not cat_df.empty:
+        target_col = rev_col if rev_col in cat_df.columns else cat_df.columns[0]
+        rev_by_cat = {str(k): float(v) for k, v in cat_df[target_col].items()}
+
+    return {
+        "cat_col": cat_col_name,
+        "cat_df": cat_df,
+        "trend_df": trend_df,
+        "trend_points": trend_points,
+        "rev_by_cat": rev_by_cat,
+    }
+
+
+def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict):
+    """Renders live, interactive charts for the CFO audit brief using the current dataset."""
+    series = extract_live_chart_series(cleaned_df)
+    cat_df: pd.DataFrame = series["cat_df"]
+    trend_df: pd.DataFrame = series["trend_df"]
+
+    rev = float(totals.get("total_revenue", 0.0) or 0.0)
+    costs = float(totals.get("total_costs", 0.0) or 0.0)
+    profit = float(totals.get("net_profit", 0.0) or 0.0)
+
+    st.markdown("### 📉 Live Audit Charts (Plain-English View)")
+    st.caption(
+        "These live charts update automatically whenever you upload a new file. "
+        "Money Coming In = revenue/sales; Total Spending = costs/expenses; Money Kept = net profit left over."
+    )
+
+    c_left, c_right = st.columns(2)
+    with c_left:
+        st.markdown("**Money Coming In vs. Spending & Money Kept by Category**")
+        if not cat_df.empty:
+            st.bar_chart(cat_df, height=300)
+        else:
+            st.info(
+                "No category column was detected in this file. "
+                "Showing overall Money Coming In, Total Spending, and Money Kept instead."
+            )
+            overview_df = pd.DataFrame(
+                {"Amount (₦)": [rev, costs, profit]},
+                index=["Money Coming In", "Total Spending", "Money Kept"],
+            )
+            st.bar_chart(overview_df, height=260)
+
+    with c_right:
+        st.markdown("**How Money Moves Month by Month**")
+        if not trend_df.empty and len(trend_df) >= 2:
+            st.line_chart(trend_df, height=300)
+        else:
+            st.info(
+                "Add a date or month column with at least two periods to see how money coming in and spending change over time."
+            )
+
+
+def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_adj: int):
+    """Renders a live chart comparing Current Numbers vs. the active What-If Scenario."""
+    base_rev = float(totals.get("total_revenue", 0.0) or 0.0)
+    base_cost = float(totals.get("total_costs", 0.0) or 0.0)
+    base_profit = float(totals.get("net_profit", 0.0) or 0.0)
+
+    sim_rev = float(sim_res.get("revenue", 0.0) or 0.0)
+    sim_cost = float(sim_res.get("costs", 0.0) or 0.0)
+    sim_profit = float(sim_res.get("net_profit", 0.0) or 0.0)
+
+    comp_df = pd.DataFrame(
+        {
+            "Current File": [base_rev, base_cost, base_profit],
+            f"What-If (Rev {rev_adj:+d}%, Cost {cost_adj:+d}%)": [sim_rev, sim_cost, sim_profit],
+        },
+        index=["Money Coming In", "Total Spending", "Money Kept (Profit)"],
+    )
+
+    st.markdown("**Live What-If Comparison Chart (Updates Immediately When You Move Sliders)**")
+    st.bar_chart(comp_df, height=320)
+
+
+def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: float, outliers: list) -> dict:
+    """Builds a clean summary payload for the AI CFO backend."""
+    series = extract_live_chart_series(cleaned_df)
     return {
         "metadata": {
             "total_rows": int(len(cleaned_df)),
@@ -267,8 +366,8 @@ def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: f
             "profit_margin": float(totals.get("profit_margin", 0.0) or 0.0),
             "cost_known": bool(float(totals.get("total_costs", 0.0) or 0.0) > 0),
         },
-        "revenue_by_category": cat_breakdown,
-        "trend": {"points": trend_points},
+        "revenue_by_category": series["rev_by_cat"],
+        "trend": {"points": series["trend_points"]},
         "anomalies": outliers[:5],
         "warnings": [],
     }
@@ -361,12 +460,12 @@ def request_ai_cfo_advisory(
 
 
 def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_text: str):
-    """Renders structured CFO advisory cards cleanly, with fallback to plain advisory text."""
+    """Renders structured CFO advisory cards cleanly in plain English, with fallback to plain text."""
     if not structured:
         st.markdown(
             f"""
             <div class="finch-card">
-                <span class="finch-badge-teal">CFO ADVISORY BRIEF</span>
+                <span class="finch-badge-teal">CFO AUDIT BRIEF (PLAIN ENGLISH)</span>
                 <div class="finch-muted">{fallback_text}</div>
             </div>
             """,
@@ -384,11 +483,11 @@ def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_te
     st.markdown(
         f"""
         <div class="finch-card">
-            <span class="finch-badge-teal">EXECUTIVE VERDICT</span>
+            <span class="finch-badge-teal">THE BIG PICTURE (PLAIN ENGLISH)</span>
             <div class="finch-muted">{verdict}</div>
         </div>
         <div class="finch-card">
-            <span class="finch-badge-gold">MARGIN & CASH DIAGNOSIS</span>
+            <span class="finch-badge-gold">MONEY KEPT & CASH HEALTH (WHAT THE NUMBERS MEAN)</span>
             <div class="finch-muted">{diagnosis}</div>
         </div>
         """,
@@ -400,7 +499,7 @@ def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_te
         st.markdown(
             f"""
             <div class="finch-card-gold">
-                <span class="finch-badge-gold">ANOMALIES & RED FLAGS</span>
+                <span class="finch-badge-gold">UNUSUAL ENTRIES & WARNING SIGNS</span>
                 <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{bullets}</ul>
             </div>
             """,
@@ -409,9 +508,9 @@ def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_te
 
     c30, c60, c90 = st.columns(3)
     for col, title, key in [
-        (c30, "30-DAY PLAN", "days_30"),
-        (c60, "60-DAY PLAN", "days_60"),
-        (c90, "90-DAY PLAN", "days_90"),
+        (c30, "NEXT 30 DAYS", "days_30"),
+        (c60, "DAYS 31 TO 60", "days_60"),
+        (c90, "DAYS 61 TO 90", "days_90"),
     ]:
         items = plan.get(key) or []
         lis = "".join(f"<li>{x}</li>" for x in items) if items else "<li>No specific items listed.</li>"
@@ -435,7 +534,7 @@ def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_te
             st.markdown(
                 f"""
                 <div class="finch-card">
-                    <span class="finch-badge-teal">BOARD & DECK TALKING POINTS</span>
+                    <span class="finch-badge-teal">KEY POINTS FOR YOUR PRESENTATION</span>
                     <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{slide_rows}</ul>
                 </div>
                 """,
@@ -447,7 +546,7 @@ def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_te
         st.markdown(
             f"""
             <div class="finch-card-gold">
-                <span class="finch-badge-gold">MISSING DATA FLAGS</span>
+                <span class="finch-badge-gold">WHAT IS MISSING FROM YOUR SPREADSHEET</span>
                 <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{mf_bullets}</ul>
             </div>
             """,
@@ -636,7 +735,7 @@ if not st.session_state.authenticated:
             <span class="finch-badge-teal">EXECUTIVE FINANCIAL SUITE</span>
             <h2 style="margin:0.2rem 0 0.3rem 0;">Welcome to <span class="finch-gold-text">FINCH</span></h2>
             <div class="finch-muted">
-                Spreadsheet diagnostics, fractional CFO advisory, scenario modeling, and executive
+                Spreadsheet diagnostics, plain-English CFO audit briefs, what-if scenario modeling, and executive
                 slide decks in one focused workspace.
             </div>
         </div>
@@ -795,13 +894,13 @@ with st.sidebar:
 st.markdown(
     f"""
     <div class="finch-card">
-        <span class="finch-badge-teal">FRACTIONAL CFO WORKSPACE</span>
+        <span class="finch-badge-teal">PLAIN-ENGLISH CFO WORKSPACE</span>
         <h1 style="margin:0.15rem 0 0.3rem 0; font-size:1.85rem;">
             <span class="finch-gold-text">FINCH</span> Executive Financial Intelligence
         </h1>
         <div class="finch-muted">
-            Clean spreadsheets, review core margins, simulate revenue and cost shifts, export executive
-            slides, and track past audits.
+            Step 1: Generate your plain-English CFO audit brief and live charts. Step 2: Test what-if scenarios
+            and build your presentation deck when you're ready to present.
         </div>
     </div>
     """,
@@ -818,7 +917,7 @@ if not uploaded_file:
             </div>
             <div class="finch-muted">
                 Use the file uploader in the sidebar to load a <code>.csv</code> or <code>.xlsx</code> file
-                and generate your financial audit, scenario forecast, and presentation deck.
+                and start with your CFO audit brief.
             </div>
         </div>
         """,
@@ -845,44 +944,48 @@ totals = extract_kpis(cleaned_df)
 health_score = generate_health_score(cleaned_df)
 outliers = detect_outliers(cleaned_df)
 
-# Navigation Tabs
-tab_audit, tab_simulator, tab_deck, tab_history = st.tabs([
-    "📊 Financial Audit & AI Advisor",
-    "🧮 What-If Simulator",
-    "📈 Executive PPTX Deck",
-    "📜 Audit History",
+# Navigation Tabs: Audit Brief first, then What-If Scenarios & Presentation Deck, then History
+tab_audit, tab_deck_whatif, tab_history = st.tabs([
+    "📊 1. CFO Audit Brief & Live Charts",
+    "📈 2. What-If Scenarios & PowerPoint Deck",
+    "📜 3. Past Audits",
 ])
 
 with tab_audit:
-    st.header("Executive Financial Health & Advisory")
+    st.header("Plain-English Financial Audit Brief")
+    st.caption(
+        "Revenue = money coming in from sales/clients • Net Profit = money left over after spending • "
+        "Profit Margin = share of every naira kept as profit • Health Score = how clean and complete your file is."
+    )
 
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Total Revenue", f"₦{totals.get('total_revenue', 0):,.2f}")
-    col2.metric("Net Profit", f"₦{totals.get('net_profit', 0):,.2f}")
-    col3.metric("Profit Margin", f"{totals.get('profit_margin', 0):.2f}%")
-    col4.metric("Health Score", f"{health_score}/100")
+    col1.metric("Money Coming In (Revenue)", f"₦{totals.get('total_revenue', 0):,.2f}")
+    col2.metric("Money Left Over (Net Profit)", f"₦{totals.get('net_profit', 0):,.2f}")
+    col3.metric("Share Kept (Profit Margin)", f"{totals.get('profit_margin', 0):.2f}%")
+    col4.metric("Data Health Score", f"{health_score}/100")
 
+    render_live_audit_charts(cleaned_df, totals)
+
+    st.markdown("---")
     opt_c1, opt_c2 = st.columns([1.4, 1.6])
     with opt_c1:
         cash_input = st.number_input(
-            "Optional Cash on Hand (₦) for Runway",
+            "Cash in Bank Right Now (₦) — Optional",
             min_value=0.0,
             value=0.0,
             step=10000.0,
-            help="Leave at 0 if cash balance is not tracked; missing cash is explicitly flagged.",
+            help="Enter how much cash you currently have if you want runway (how many months cash lasts) checked.",
         )
     with opt_c2:
         deep_committee = st.checkbox(
-            "Deep 3-Pass CFO Committee Mode (uses 3x API calls)",
+            "3-Pass CFO Committee Review (uses 3x AI calls)",
             value=False,
-            help="Off by default to stay well inside free/trial API call limits.",
+            help="Off by default to save free-tier AI calls.",
         )
 
     cash_to_send: Optional[float] = float(cash_input) if cash_input > 0 else None
 
-    st.markdown("---")
-
-    if st.button("🚀 Run AI CFO Advisory Audit", type="primary"):
+    if st.button("🚀 Generate Detailed Plain-English CFO Brief", type="primary"):
         if not is_master_admin and user_tier == "free":
             allowed = check_and_increment_daily_usage(user_email, user_tier)
             if not allowed:
@@ -910,7 +1013,7 @@ with tab_audit:
                         )
                 st.stop()
 
-        with st.spinner("Computing deterministic KPIs and generating fractional CFO brief..."):
+        with st.spinner("Crunching your numbers and writing your plain-English CFO audit brief..."):
             verified_stats = build_verified_stats(cleaned_df, totals, health_score, outliers)
             saved_scenarios = load_scenarios_db(st.session_state.username, uploaded_file.name)
             ok, result_text, structured_data = request_ai_cfo_advisory(
@@ -928,7 +1031,7 @@ with tab_audit:
                     "structured": structured_data,
                     "cash_on_hand": cash_to_send,
                 }
-                st.success("Audit complete!")
+                st.success("CFO Audit Brief ready!")
                 save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, result_text)
             else:
                 st.session_state.last_advisory_bundle = None
@@ -942,29 +1045,39 @@ with tab_audit:
     if isinstance(bundle, dict) and bundle.get("file_name") == uploaded_file.name:
         render_structured_advisory(bundle.get("structured"), bundle.get("fallback_text") or "")
 
-with tab_simulator:
-    st.header("What-If Scenario Simulator")
-    st.write("Test revenue and cost adjustments to forecast future margins.")
+with tab_deck_whatif:
+    st.header("What-If Scenarios & Presentation Deck Builder")
+    st.write(
+        "Once your audit brief is ready, test 'what if' changes to money coming in and spending here—with a live chart—before building your presentation slides."
+    )
 
-    rev_adj = st.slider("Revenue Adjustment (%)", -50, 50, 10)
-    cost_adj = st.slider("Cost Adjustment (%)", -50, 50, -5)
+    s_col1, s_col2 = st.columns(2)
+    with s_col1:
+        rev_adj = st.slider("What if Money Coming In changes by (%)", -50, 100, 15)
+    with s_col2:
+        cost_adj = st.slider("What if Total Spending changes by (%)", -50, 100, -10)
 
     sim_res = run_simulation(totals, rev_adj, cost_adj)
 
-    col_a, col_b, col_c = st.columns(3)
-    col_a.metric("Simulated Revenue", f"₦{sim_res['revenue']:,.2f}", f"{rev_adj}%")
-    col_b.metric("Simulated Costs", f"₦{sim_res['costs']:,.2f}", f"{cost_adj}%")
-    col_c.metric("Simulated Net Profit", f"₦{sim_res['net_profit']:,.2f}", f"{sim_res['profit_margin']:.1f}%")
+    m_col1, m_col2, m_col3 = st.columns(3)
+    m_col1.metric("What-If Money Coming In", f"₦{sim_res['revenue']:,.2f}", f"{rev_adj:+d}%")
+    m_col2.metric("What-If Total Spending", f"₦{sim_res['costs']:,.2f}", f"{cost_adj:+d}%")
+    m_col3.metric("What-If Money Kept", f"₦{sim_res['net_profit']:,.2f}", f"{sim_res['profit_margin']:.1f}% margin")
 
-with tab_deck:
-    st.header("12-Slide Executive PowerPoint Deck Generator")
+    render_live_what_if_chart(totals, sim_res, rev_adj, cost_adj)
+
+    st.markdown("---")
+    st.subheader("Export PowerPoint Presentation (.pptx)")
 
     if is_master_admin or user_tier in ["pro", "enterprise"]:
-        st.write("Generate a board-ready executive presentation deck complete with native charts and metrics.")
-        if st.button("Generate & Download Executive PPTX"):
-            with st.spinner("Building executive presentation..."):
+        st.write(
+            "Generates a 12-slide presentation in plain English with static charts and your active what-if scenario."
+        )
+        if st.button("Generate & Download Executive PPTX", type="primary"):
+            with st.spinner("Building PowerPoint presentation with charts and scenario numbers..."):
                 bundle = st.session_state.get("last_advisory_bundle") or {}
                 structured = bundle.get("structured") if bundle.get("file_name") == uploaded_file.name else {}
+                series = extract_live_chart_series(cleaned_df)
                 facts_payload = {
                     "totals": {
                         "total_revenue": totals.get("total_revenue", 0.0),
@@ -980,12 +1093,19 @@ with tab_deck:
                         "duplicate_rows": int(cleaned_df.duplicated().sum()) if not cleaned_df.empty else 0,
                         "anomaly_count": int(len(outliers)),
                     },
-                    "revenue_by_category": {},
-                    "trend": {"points": []},
+                    "revenue_by_category": series["rev_by_cat"],
+                    "trend": {"points": series["trend_points"]},
                     "anomalies": outliers[:5],
                     "cash_on_hand": bundle.get("cash_on_hand") if bundle.get("file_name") == uploaded_file.name else None,
                     "structured_advisory": structured or {},
                     "slide_talking_points": (structured or {}).get("slide_talking_points") or [],
+                    "active_what_if": {
+                        "label": f"Custom What-If (Money In {rev_adj:+d}%, Spending {cost_adj:+d}%)",
+                        "rev": sim_res.get("revenue", 0.0),
+                        "cost": sim_res.get("costs", 0.0),
+                        "profit": sim_res.get("net_profit", 0.0),
+                        "margin": sim_res.get("profit_margin", 0.0),
+                    },
                 }
                 deck_bytes = create_executive_deck(
                     facts_payload,
@@ -1008,7 +1128,7 @@ with tab_deck:
                 </div>
                 <div class="finch-muted">
                     Payment is required to upgrade to <strong>Pro (₦14,999/mo)</strong> or <strong>Enterprise (₦99,000/mo)</strong>
-                    and unlock 12-slide board presentation exports.
+                    and unlock PowerPoint presentation exports.
                 </div>
             </div>
             """,
@@ -1035,9 +1155,9 @@ with tab_history:
     if history_records:
         for rec in history_records:
             with st.expander(f"📁 {rec.get('file_name', 'Audit')} - {rec.get('timestamp', 'Recent')}"):
-                st.write(f"**Total Revenue:** ₦{rec.get('total_revenue', 0):,.2f}")
-                st.write(f"**Net Profit:** ₦{rec.get('net_profit', 0):,.2f}")
-                st.write(f"**Profit Margin:** {rec.get('profit_margin', 0):,.2f}%")
+                st.write(f"**Money Coming In (Revenue):** ₦{rec.get('total_revenue', 0):,.2f}")
+                st.write(f"**Money Left Over (Net Profit):** ₦{rec.get('net_profit', 0):,.2f}")
+                st.write(f"**Share Kept (Profit Margin):** {rec.get('profit_margin', 0):,.2f}%")
                 st.markdown(f"**Advisory:** {rec.get('advisory', 'N/A')}")
     else:
         st.info("No past audit history found for this account.")
