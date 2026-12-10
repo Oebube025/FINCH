@@ -2,8 +2,10 @@
 App1.py - FINCH Spreadsheet Analyzer & Executive CFO Suite (Full Cinematic Splash & Phase 4 Backend)
 """
 import os
+import requests
 import streamlit as st
 import pandas as pd
+import numpy as np
 from datetime import datetime
 
 # Import modular backend functions
@@ -13,11 +15,11 @@ from deck_builder import create_executive_deck
 from finch_intro import show_finch_intro
 from database import (
     init_db, create_user, verify_user, reset_user_password, get_user_email,
-    save_audit_history_db, load_user_history_db,
+    save_audit_history_db, load_user_history_db, load_scenarios_db,
     get_user_tier, update_user_tier, check_and_increment_daily_usage
 )
 
-# FINCH Palette with requested #0B0F19 background
+# FINCH Palette with #0B0F19 background
 FINCH_BG = "#0B0F19"
 FINCH_TEAL = "#0CA69F"
 FINCH_GOLD = "#ECA953"
@@ -184,6 +186,121 @@ def render_intro_block(mode: str):
     st.markdown("</div>", unsafe_allow_html=True)
 
 
+def render_friendly_error(badge_label: str, headline: str, description: str):
+    """Displays a clean, non-technical error card without raw HTTP status codes."""
+    st.markdown(
+        f"""
+        <div class="finch-card-gold">
+            <span class="finch-badge-gold">{badge_label}</span>
+            <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.3rem;">
+                {headline}
+            </div>
+            <div class="finch-muted">{description}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: float, outliers: list) -> dict:
+    """Builds a clean summary payload for the Phase 1 AI CFO backend."""
+    cat_breakdown = {}
+    num_cols = cleaned_df.select_dtypes(include=[np.number]).columns.tolist()
+    for col in cleaned_df.columns:
+        if cleaned_df[col].dtype == object:
+            nunique = cleaned_df[col].nunique(dropna=True)
+            if 1 < nunique <= 15 and num_cols:
+                grouped = cleaned_df.groupby(col, dropna=True)[num_cols[0]].sum().sort_values(ascending=False)
+                cat_breakdown = {str(k): float(v) for k, v in grouped.head(15).items()}
+                break
+
+    return {
+        "metadata": {
+            "total_rows": int(len(cleaned_df)),
+            "data_health_index": int(round(health_score)),
+            "missing_cells": int(cleaned_df.isna().sum().sum()) if not cleaned_df.empty else 0,
+            "duplicate_rows": int(cleaned_df.duplicated().sum()) if not cleaned_df.empty else 0,
+            "anomaly_count": int(len(outliers)),
+        },
+        "totals": {
+            "total_revenue": float(totals.get("total_revenue", 0.0) or 0.0),
+            "total_costs": float(totals.get("total_costs", 0.0) or 0.0),
+            "net_profit": float(totals.get("net_profit", 0.0) or 0.0),
+            "profit_margin": float(totals.get("profit_margin", 0.0) or 0.0),
+            "cost_known": bool(float(totals.get("total_costs", 0.0) or 0.0) > 0),
+        },
+        "revenue_by_category": cat_breakdown,
+        "trend": {"points": []},
+        "anomalies": outliers[:5],
+        "warnings": [],
+    }
+
+
+def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios: list, currency: str = "₦") -> tuple[bool, str]:
+    """
+    Calls the FastAPI /api/ai-advisory endpoint and returns (success, message_or_advisory).
+    Never exposes raw HTTP error codes like 429 to the end user.
+    """
+    backend_url = (os.getenv("BACKEND_API_URL") or os.getenv("FASTAPI_BACKEND_URL") or "").strip().rstrip("/")
+    api_key = (os.getenv("BACKEND_SECRET_KEY") or "").strip()
+
+    if not backend_url or not api_key:
+        return (
+            False,
+            "The AI CFO advisory service is not connected yet. Please configure the backend URL and API key in your environment settings and try again."
+        )
+
+    endpoint = f"{backend_url}/api/ai-advisory"
+    headers = {
+        "Content-Type": "application/json",
+        "X-API-Key": api_key,
+        "X-User-Id": (user_id or "anonymous")[:64],
+    }
+    payload = {
+        "verified_stats": verified_stats,
+        "saved_scenarios": saved_scenarios or [],
+        "currency": currency,
+    }
+
+    try:
+        resp = requests.post(endpoint, json=payload, headers=headers, timeout=45)
+        if resp.status_code == 200:
+            data = resp.json() if resp.content else {}
+            advisory = (data.get("advisory") or "").strip()
+            if advisory:
+                return True, advisory
+            return False, "The AI CFO service returned an empty report. Please try running the audit again."
+        if resp.status_code == 429:
+            return (
+                False,
+                "You have reached the current AI advisory request limit for this period. Please wait a little while before requesting another report."
+            )
+        if resp.status_code == 413:
+            return (
+                False,
+                "Your dataset summary is too large for a single AI advisory request. Try uploading a smaller file or fewer rows."
+            )
+        return (
+            False,
+            "We could not generate the AI CFO advisory right now due to a temporary service issue. Please try again in a moment."
+        )
+    except requests.Timeout:
+        return (
+            False,
+            "The AI CFO advisory took too long to respond. Please try again in a moment."
+        )
+    except requests.RequestException:
+        return (
+            False,
+            "Unable to reach the AI CFO advisory service right now. Please check your connection or try again shortly."
+        )
+    except Exception:
+        return (
+            False,
+            "Something went wrong while generating your AI CFO advisory. Please try again."
+        )
+
+
 apply_finch_theme()
 
 # Initialize database connection
@@ -286,17 +403,10 @@ if not st.session_state.authenticated and st.session_state.nav_state == "forgot_
     )
 
     if not db_connected:
-        st.markdown(
-            f"""
-            <div class="finch-card-gold">
-                <span class="finch-badge-gold">DATABASE OFFLINE</span>
-                <div class="finch-muted">
-                    <code>DATABASE_URL</code> is not active in this environment. Password reset requires a
-                    live database connection.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        render_friendly_error(
+            "DATABASE OFFLINE",
+            "Database Connection Unavailable",
+            "Password reset requires a live database connection. Please check your database configuration and try again."
         )
 
     reset_lookup = st.text_input("Registered Username or Business Email", key="fp_lookup")
@@ -355,17 +465,10 @@ if not st.session_state.authenticated:
     )
 
     if not db_connected:
-        st.markdown(
-            f"""
-            <div class="finch-card-gold">
-                <span class="finch-badge-gold">DATABASE OFFLINE</span>
-                <div class="finch-muted">
-                    <code>DATABASE_URL</code> is not active in this environment. Sign-in, registration,
-                    and password reset require a live database connection.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        render_friendly_error(
+            "DATABASE OFFLINE",
+            "Database Connection Unavailable",
+            "Sign-in, registration, and password reset require a live database connection."
         )
 
     tab_login, tab_signup = st.tabs(["🔑 Sign In", "📝 Create Account & Choose Tier"])
@@ -540,7 +643,11 @@ try:
     else:
         df = pd.read_excel(uploaded_file)
 except Exception as e:
-    st.error(f"Error reading file: {e}")
+    render_friendly_error(
+        "FILE READ ISSUE",
+        "Could Not Read Your Spreadsheet",
+        f"Please check that your file is a valid CSV or Excel spreadsheet. ({e})"
+    )
     st.stop()
 
 cleaned_df = clean_data(df)
@@ -571,10 +678,10 @@ with tab_audit:
         if not is_master_admin and user_tier == "free":
             allowed = check_and_increment_daily_usage(user_email, user_tier)
             if not allowed:
-                st.error("🔒 **Daily Free Limit Reached!**")
-                st.warning(
-                    "You have used all **5 free analyses** for today. Upgrade to **Pro (₦14,999/mo)** "
-                    "or **Enterprise (₦99,000/mo)** for unlimited uploads, or return tomorrow for 5 fresh uses."
+                render_friendly_error(
+                    "DAILY LIMIT REACHED",
+                    "Daily Free Limit Reached",
+                    "You have used all 5 free analyses for today. Upgrade to Pro (₦14,999/mo) or Enterprise (₦99,000/mo) for unlimited uploads, or come back tomorrow for 5 fresh free uses."
                 )
 
                 with st.expander("⭐ Upgrade Your Account", expanded=True):
@@ -596,23 +703,32 @@ with tab_audit:
                 st.stop()
 
         with st.spinner("Analyzing spreadsheet data and generating fractional CFO brief..."):
-            advisory_text = (
-                f"Executive Audit generated for {uploaded_file.name}. "
-                f"Total Revenue: ₦{totals.get('total_revenue', 0):,.2f}, "
-                f"Net Profit: ₦{totals.get('net_profit', 0):,.2f}."
+            verified_stats = build_verified_stats(cleaned_df, totals, health_score, outliers)
+            saved_scenarios = load_scenarios_db(st.session_state.username, uploaded_file.name)
+            ok, result_text = request_ai_cfo_advisory(
+                user_id=user_email or st.session_state.username,
+                verified_stats=verified_stats,
+                saved_scenarios=saved_scenarios,
+                currency="₦",
             )
-            st.success("Audit complete!")
-            st.markdown(
-                f"""
-                <div class="finch-card">
-                    <span class="finch-badge-teal">CFO SUMMARY</span>
-                    <div class="finch-muted">{advisory_text}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-            save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, advisory_text)
+            if ok:
+                st.success("Audit complete!")
+                st.markdown(
+                    f"""
+                    <div class="finch-card">
+                        <span class="finch-badge-teal">CFO ADVISORY BRIEF</span>
+                        <div class="finch-muted">{result_text}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, result_text)
+            else:
+                render_friendly_error(
+                    "ADVISORY NOTICE",
+                    "AI CFO Advisory Could Not Be Completed",
+                    result_text
+                )
 
 with tab_simulator:
     st.header("What-If Scenario Simulator")
