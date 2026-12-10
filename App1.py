@@ -1,5 +1,5 @@
 """
-App1.py - FINCH Spreadsheet Analyzer & Executive CFO Suite
+App1.py - FINCH Spreadsheet Analyzer, Multi-File Reconciler & Executive CFO Suite
 """
 import os
 from datetime import datetime
@@ -32,6 +32,7 @@ from database import (
 )
 from deck_builder import create_executive_deck
 from finch_intro import show_finch_intro
+from reconciler import reconcile_files
 from simulator import run_simulation
 
 # Strict FINCH Palette (#0B0F19, #111827, #0CA69F, #ECA953, #EBFFFF)
@@ -210,14 +211,12 @@ def apply_finch_theme() -> None:
 
 
 def render_intro_block(mode: str) -> None:
-    """Renders show_finch_intro inside a container locked to #0B0F19."""
     st.markdown('<div class="finch-intro-seamless">', unsafe_allow_html=True)
     show_finch_intro(mode=mode, bg=FINCH_BG)
     st.markdown("</div>", unsafe_allow_html=True)
 
 
 def render_friendly_error(badge_label: str, headline: str, description: str) -> None:
-    """Displays a clean, non-technical error card without raw HTTP status codes."""
     st.markdown(
         f"""
         <div class="finch-card-gold">
@@ -244,6 +243,8 @@ def extract_live_chart_series(cleaned_df: pd.DataFrame) -> Dict[str, Any]:
     cat_df = pd.DataFrame()
     cat_col_name: Optional[str] = None
     for col in cleaned_df.columns:
+        if col.startswith("_"):
+            continue
         if cleaned_df[col].dtype == object:
             nunique = cleaned_df[col].nunique(dropna=True)
             if 1 < nunique <= 20 and primary_val_col:
@@ -260,7 +261,7 @@ def extract_live_chart_series(cleaned_df: pd.DataFrame) -> Dict[str, Any]:
     trend_points: List[Dict[str, Any]] = []
     date_cols = [
         c for c in cleaned_df.columns
-        if any(tok in c.lower() for tok in ("date", "month", "period", "week", "year"))
+        if not c.startswith("_") and any(tok in c.lower() for tok in ("date", "month", "period", "week", "year"))
     ]
     if date_cols and primary_val_col:
         parsed_dates = pd.to_datetime(cleaned_df[date_cols[0]], errors="coerce")
@@ -292,7 +293,7 @@ def extract_live_chart_series(cleaned_df: pd.DataFrame) -> Dict[str, Any]:
 
 
 def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict) -> None:
-    """Renders live, claymorphic charts for the CFO audit brief using charts_builder."""
+    """Renders live claymorphic charts for the CFO audit brief using charts_builder."""
     series = extract_live_chart_series(cleaned_df)
     cat_df: pd.DataFrame = series["cat_df"]
     trend_df: pd.DataFrame = series["trend_df"]
@@ -344,7 +345,6 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict) -> None:
 
 
 def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_adj: int) -> None:
-    """Renders a live claymorphic chart comparing Current Numbers vs. What-If Scenario."""
     base_rev = float(totals.get("total_revenue", 0.0) or 0.0)
     base_cost = float(totals.get("total_costs", 0.0) or 0.0)
     base_profit = float(totals.get("net_profit", 0.0) or 0.0)
@@ -379,16 +379,27 @@ def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_ad
         st.bar_chart(comp_df, height=320)
 
 
-def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: float, outliers: list) -> dict:
-    """Builds a clean summary payload for the AI CFO backend."""
+def build_verified_stats(
+    cleaned_df: pd.DataFrame,
+    totals: dict,
+    health_score: float,
+    outliers: list,
+    recon_summary: Optional[Dict[str, Any]] = None,
+) -> dict:
     series = extract_live_chart_series(cleaned_df)
+    dup_count = (
+        int(recon_summary.get("total_duplicate_rows", 0))
+        if recon_summary
+        else (int(cleaned_df.duplicated().sum()) if not cleaned_df.empty else 0)
+    )
     return {
         "metadata": {
             "total_rows": int(len(cleaned_df)),
             "data_health_index": int(round(health_score)),
             "missing_cells": int(cleaned_df.isna().sum().sum()) if not cleaned_df.empty else 0,
-            "duplicate_rows": int(cleaned_df.duplicated().sum()) if not cleaned_df.empty else 0,
+            "duplicate_rows": dup_count,
             "anomaly_count": int(len(outliers)),
+            "reconciliation": recon_summary or {},
         },
         "totals": {
             "total_revenue": float(totals.get("total_revenue", 0.0) or 0.0),
@@ -412,7 +423,6 @@ def request_ai_cfo_advisory(
     cash_on_hand: Optional[float] = None,
     deep_committee: bool = False,
 ) -> tuple[bool, str, Optional[Dict[str, Any]]]:
-    """Calls the backend /api/ai-advisory endpoint and returns (success, fallback_markdown, structured_dict)."""
     backend_url = (
         get_config_value("BACKEND_URL")
         or get_config_value("BACKEND_API_URL")
@@ -488,7 +498,6 @@ def request_ai_cfo_advisory(
 
 
 def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_text: str) -> None:
-    """Renders structured CFO advisory cards cleanly in plain English."""
     if not structured:
         st.markdown(
             f"""
@@ -724,7 +733,8 @@ if not st.session_state.authenticated:
             <span class="finch-badge-teal">EXECUTIVE FINANCIAL SUITE</span>
             <h2 style="margin:0.2rem 0 0.3rem 0;">Welcome to <span class="finch-gold-text">FINCH</span></h2>
             <div class="finch-muted">
-                Plain-English CFO audit briefs, live reactive charts, what-if scenario modeling, and presentation slide decks.
+                Plain-English CFO audit briefs, multi-file reconciliation (CSV + Excel), duplicate detection,
+                live claymorphic charts, what-if scenario modeling, and presentation slide decks.
             </div>
         </div>
         """,
@@ -848,8 +858,18 @@ with st.sidebar:
         st.rerun()
 
     st.markdown("---")
-    st.markdown("### 📂 Upload Spreadsheet")
-    uploaded_file = st.file_uploader("Upload CSV or Excel file", type=["csv", "xlsx", "xls"])
+    st.markdown("### 📂 Upload Spreadsheets")
+    uploaded_files = st.file_uploader(
+        "Upload one or more CSV / Excel files",
+        type=["csv", "xlsx", "xls"],
+        accept_multiple_files=True,
+        help="Upload a single file or mix multiple .csv and .xlsx/.xls files to compare and detect duplicates.",
+    )
+    auto_deduplicate = st.checkbox(
+        "Remove detected duplicates from CFO KPIs & Charts",
+        value=True,
+        help="Prevents duplicate rows across CSV/Excel files from inflating revenue or expenses.",
+    )
 
 st.markdown(
     f"""
@@ -859,47 +879,59 @@ st.markdown(
             <span class="finch-gold-text">FINCH</span> Executive Financial Intelligence
         </h1>
         <div class="finch-muted">
-            Start with your <strong>CFO Audit Brief & Live Charts</strong> first, then test <strong>What-If Scenarios</strong>
-            and export your <strong>PowerPoint Deck</strong>.
+            Upload one or multiple <strong>CSV and Excel</strong> files to automatically detect duplicate rows,
+            reconcile numbers across files, and generate plain-English CFO briefs & claymorphic presentations.
         </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-if not uploaded_file:
+if not uploaded_files:
     st.markdown(
         f"""
         <div class="finch-card">
             <span class="finch-badge-gold">READY FOR UPLOAD</span>
             <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1.05rem; margin-bottom:0.25rem;">
-                Upload a Financial Spreadsheet to Begin
+                Upload Financial Spreadsheets to Begin
             </div>
-            <div class="finch-muted">Upload a <code>.csv</code> or <code>.xlsx</code> file in the sidebar to start.</div>
+            <div class="finch-muted">
+                Select one or multiple <code>.csv</code>, <code>.xlsx</code>, or <code>.xls</code> files in the sidebar
+                to run duplicate detection, cross-file reconciliation, and CFO analysis.
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
     st.stop()
 
-try:
-    if uploaded_file.name.endswith(".csv"):
-        df = pd.read_csv(uploaded_file)
-    else:
-        df = pd.read_excel(uploaded_file)
-except Exception as e:
-    render_friendly_error("FILE READ ISSUE", "Could Not Read Your Spreadsheet", f"Check that your file is valid. ({e})")
+recon_result = reconcile_files(uploaded_files, deduplicate_for_analysis=auto_deduplicate)
+for warn_msg in recon_result.get("warnings", []):
+    st.warning(warn_msg)
+
+if not recon_result.get("ok"):
+    render_friendly_error(
+        "FILE READ ISSUE",
+        "Could Not Read Uploaded Files",
+        "Please verify that your CSV or Excel files contain valid tabular rows.",
+    )
     st.stop()
 
-cleaned_df = clean_data(df)
+recon_summary = recon_result["summary"]
+cleaned_df = clean_data(recon_result["reconciled_df"])
 totals = extract_kpis(cleaned_df)
 health_score = generate_health_score(cleaned_df)
 outliers = detect_outliers(cleaned_df)
 
-tab_audit, tab_deck_whatif, tab_history = st.tabs([
+bundle_label = ", ".join(f.name for f in uploaded_files)
+if len(bundle_label) > 80:
+    bundle_label = f"{len(uploaded_files)} files ({uploaded_files[0].name} + {len(uploaded_files) - 1} more)"
+
+tab_audit, tab_recon, tab_deck_whatif, tab_history = st.tabs([
     "📊 1. CFO Audit Brief & Live Charts",
-    "📈 2. What-If Scenarios & PowerPoint Deck",
-    "📜 3. Past Audits",
+    "🔍 2. Multi-File Reconciliation & Duplicates",
+    "📈 3. What-If Scenarios & PowerPoint Deck",
+    "📜 4. Past Audits",
 ])
 
 with tab_audit:
@@ -908,6 +940,21 @@ with tab_audit:
         "Money Coming In = revenue/sales • Money Left Over = net profit after expenses • "
         "Share Kept = profit margin • Health Score = data completeness & cleanliness."
     )
+
+    if recon_summary.get("total_duplicate_rows", 0) > 0:
+        dup_total = recon_summary["total_duplicate_rows"]
+        cross_dups = recon_summary["cross_file_duplicates"]
+        within_dups = recon_summary["within_file_duplicates"]
+        action_note = (
+            "excluded from the KPI totals below so your numbers are not double-counted."
+            if auto_deduplicate
+            else "currently included in the KPI totals below (toggle in sidebar to remove)."
+        )
+        st.info(
+            f"Duplicate Alert: Detected {dup_total} duplicate row(s) "
+            f"({cross_dups} across files, {within_dups} within the same file). "
+            f"Duplicates are {action_note} Inspect them in Tab 2."
+        )
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Money Coming In (Revenue)", f"₦{totals.get('total_revenue', 0):,.2f}")
@@ -942,9 +989,15 @@ with tab_audit:
                 )
                 st.stop()
 
-        with st.spinner("Crunching your numbers and writing your plain-English CFO audit brief..."):
-            verified_stats = build_verified_stats(cleaned_df, totals, health_score, outliers)
-            saved_scenarios = load_scenarios_db(st.session_state.username, uploaded_file.name)
+        with st.spinner("Crunching your reconciled numbers and writing your plain-English CFO audit brief..."):
+            verified_stats = build_verified_stats(
+                cleaned_df,
+                totals,
+                health_score,
+                outliers,
+                recon_summary=recon_summary,
+            )
+            saved_scenarios = load_scenarios_db(st.session_state.username, bundle_label)
             ok, result_text, structured_data = request_ai_cfo_advisory(
                 user_id=user_email or st.session_state.username,
                 verified_stats=verified_stats,
@@ -955,20 +1008,87 @@ with tab_audit:
             )
             if ok:
                 st.session_state.last_advisory_bundle = {
-                    "file_name": uploaded_file.name,
+                    "file_name": bundle_label,
                     "fallback_text": result_text,
                     "structured": structured_data,
                     "cash_on_hand": cash_to_send,
                 }
                 st.success("CFO Audit Brief ready!")
-                save_audit_history_db(user_email, "Executive Audit", uploaded_file.name, totals, result_text)
+                save_audit_history_db(user_email, "Executive Audit", bundle_label, totals, result_text)
             else:
                 st.session_state.last_advisory_bundle = None
                 render_friendly_error("ADVISORY NOTICE", "AI CFO Advisory Could Not Be Completed", result_text)
 
     bundle = st.session_state.get("last_advisory_bundle")
-    if isinstance(bundle, dict) and bundle.get("file_name") == uploaded_file.name:
+    if isinstance(bundle, dict) and bundle.get("file_name") == bundle_label:
         render_structured_advisory(bundle.get("structured"), bundle.get("fallback_text") or "")
+
+with tab_recon:
+    st.header("Multi-File Reconciliation & Duplicate Row Detection")
+    st.caption(
+        "Compares all uploaded CSV and Excel sheets simultaneously, normalizes headers and numbers, "
+        "and separates unique transactions from duplicate or unmatched records."
+    )
+
+    r1, r2, r3, r4 = st.columns(4)
+    r1.metric("Files / Sheets Loaded", f"{recon_summary['files_loaded']}")
+    r2.metric("Total Raw Rows", f"{recon_summary['total_raw_rows']:,}")
+    r3.metric(
+        "Duplicate Rows Found",
+        f"{recon_summary['total_duplicate_rows']:,}",
+        f"{recon_summary['cross_file_duplicates']} cross-file",
+    )
+    r4.metric("Clean Unique Rows", f"{recon_summary['clean_unique_rows']:,}")
+
+    if recon_summary.get("match_keys_used"):
+        st.caption(f"Matching key fields used: `{', '.join(recon_summary['match_keys_used'])}`")
+
+    st.subheader("Per-File Breakdown (CSV & Excel Comparison)")
+    st.dataframe(recon_result["source_breakdown"], use_container_width=True, hide_index=True)
+
+    duplicates_df: pd.DataFrame = recon_result["duplicates_df"]
+    st.subheader(f"Detected Duplicate Rows ({len(duplicates_df)})")
+    if not duplicates_df.empty:
+        st.warning(
+            f"Estimated monetary impact of duplicate rows ({recon_summary['primary_amount_col']}): "
+            f"₦{recon_summary['duplicate_amount_impact']:,.2f}"
+        )
+        display_dup = duplicates_df.drop(columns=["_match_key"], errors="ignore")
+        st.dataframe(display_dup, use_container_width=True, hide_index=True)
+        st.download_button(
+            label="📥 Download Duplicate Rows Report (.csv)",
+            data=display_dup.to_csv(index=False).encode("utf-8"),
+            file_name=f"FINCH_Duplicates_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv",
+        )
+    else:
+        st.success("No duplicate rows were detected across your uploaded files.")
+
+    if recon_summary.get("is_multi_file"):
+        st.markdown("---")
+        unmatched_df: pd.DataFrame = recon_result["unmatched_df"]
+        matched_df: pd.DataFrame = recon_result["matched_df"]
+
+        m_col1, m_col2 = st.columns(2)
+        m_col1.metric("Cross-File Matched Rows", f"{len(matched_df):,}")
+        m_col2.metric(
+            "Single-File Unmatched Rows",
+            f"{len(unmatched_df):,}",
+            f"₦{recon_summary['unmatched_amount_impact']:,.2f}",
+        )
+
+        if not unmatched_df.empty:
+            st.subheader("Records Appearing in Only One File (Unmatched Across Sources)")
+            display_unmatched = unmatched_df.drop(columns=["_match_key"], errors="ignore")
+            st.dataframe(display_unmatched, use_container_width=True, hide_index=True)
+            st.download_button(
+                label="📥 Download Unmatched Entries (.csv)",
+                data=display_unmatched.to_csv(index=False).encode("utf-8"),
+                file_name=f"FINCH_Unmatched_Entries_{datetime.now().strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+            )
+    else:
+        st.info("Upload two or more files (e.g., an Excel ledger and a CSV bank/POS export) in the sidebar to run cross-file matching.")
 
 with tab_deck_whatif:
     st.header("What-If Scenarios & Presentation Deck Builder")
@@ -996,7 +1116,7 @@ with tab_deck_whatif:
         if st.button("Generate & Download Executive PPTX", type="primary"):
             with st.spinner("Building PowerPoint presentation with static claymorphic charts..."):
                 bundle = st.session_state.get("last_advisory_bundle") or {}
-                structured = bundle.get("structured") if bundle.get("file_name") == uploaded_file.name else {}
+                structured = bundle.get("structured") if bundle.get("file_name") == bundle_label else {}
                 series = extract_live_chart_series(cleaned_df)
                 facts_payload = {
                     "totals": {
@@ -1010,13 +1130,13 @@ with tab_deck_whatif:
                         "data_health_index": int(round(health_score)),
                         "total_rows": int(len(cleaned_df)),
                         "missing_cells": int(cleaned_df.isna().sum().sum()) if not cleaned_df.empty else 0,
-                        "duplicate_rows": int(cleaned_df.duplicated().sum()) if not cleaned_df.empty else 0,
+                        "duplicate_rows": int(recon_summary.get("total_duplicate_rows", 0)),
                         "anomaly_count": int(len(outliers)),
                     },
                     "revenue_by_category": series["rev_by_cat"],
                     "trend": {"points": series["trend_points"]},
                     "anomalies": outliers[:5],
-                    "cash_on_hand": bundle.get("cash_on_hand") if bundle.get("file_name") == uploaded_file.name else None,
+                    "cash_on_hand": bundle.get("cash_on_hand") if bundle.get("file_name") == bundle_label else None,
                     "structured_advisory": structured or {},
                     "slide_talking_points": (structured or {}).get("slide_talking_points") or [],
                     "active_what_if": {
@@ -1027,7 +1147,7 @@ with tab_deck_whatif:
                         "margin": sim_res.get("profit_margin", 0.0),
                     },
                 }
-                deck_bytes = create_executive_deck(facts_payload, currency="₦", filename=uploaded_file.name)
+                deck_bytes = create_executive_deck(facts_payload, currency="₦", filename=bundle_label)
                 st.download_button(
                     label="📥 Download .pptx Deck",
                     data=deck_bytes,
