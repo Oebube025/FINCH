@@ -22,7 +22,6 @@ def _verify_password(plain_password: str, stored_value: Optional[str]) -> bool:
     try:
         if stored_value.startswith(("$2a$", "$2b$", "$2y$")):
             return bcrypt.checkpw(pw_bytes, stored_value.encode("utf-8"))
-        # Fallback if a legacy plain string was ever stored
         return plain_password == stored_value
     except Exception:
         return False
@@ -187,7 +186,7 @@ def verify_user(username_or_email: str, password: str) -> Optional[str]:
                     """
                     SELECT username, password_hash
                     FROM tenants
-                    WHERE username = %s OR email = %s
+                    WHERE LOWER(username) = %s OR LOWER(email) = %s
                     LIMIT 1;
                     """,
                     (lookup, lookup),
@@ -227,7 +226,7 @@ def reset_user_password(
                     """
                     SELECT id, username, email, tier
                     FROM tenants
-                    WHERE username = %s OR email = %s
+                    WHERE LOWER(username) = %s OR LOWER(email) = %s
                     LIMIT 1;
                     """,
                     (lookup, lookup),
@@ -260,26 +259,34 @@ def reset_user_password(
         conn.close()
 
 
-def get_user_email(username: str) -> str:
-    clean_user = username.strip().lower()
+def get_user_email(username_or_email: str) -> str:
+    """Returns the actual email stored in the database for the account, or '' if not found."""
+    lookup = (username_or_email or "").strip().lower()
+    if not lookup:
+        return ""
     conn = db_manager.get_connection()
     if not conn:
-        return f"{clean_user}@finch.local"
+        return ""
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT email FROM tenants WHERE username = %s LIMIT 1;",
-                    (clean_user,),
+                    """
+                    SELECT email
+                    FROM tenants
+                    WHERE LOWER(username) = %s OR LOWER(email) = %s
+                    LIMIT 1;
+                    """,
+                    (lookup, lookup),
                 )
                 row = cur.fetchone()
                 if row and row.get("email"):
-                    return row["email"]
-    except Exception:
-        pass
+                    return str(row["email"]).strip()
+    except Exception as e:
+        print(f"Get user email error: {e}")
     finally:
         conn.close()
-    return f"{clean_user}@finch.local"
+    return ""
 
 
 def get_user_tier(email: str) -> str:
@@ -292,12 +299,12 @@ def get_user_tier(email: str) -> str:
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT tier FROM tenants WHERE email = %s LIMIT 1;",
+                    "SELECT tier FROM tenants WHERE LOWER(email) = %s LIMIT 1;",
                     (email.strip().lower(),),
                 )
                 row = cur.fetchone()
                 if row and row.get("tier"):
-                    return row["tier"]
+                    return str(row["tier"]).strip().lower()
     except Exception:
         pass
     finally:
@@ -315,7 +322,7 @@ def update_user_tier(email: str, new_tier: str):
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE tenants SET tier = %s WHERE email = %s;",
+                    "UPDATE tenants SET tier = %s WHERE LOWER(email) = %s;",
                     (new_tier.strip().lower(), email.strip().lower()),
                 )
     except Exception as e:
@@ -349,7 +356,7 @@ def check_and_increment_daily_usage(email: str, tier: str) -> bool:
                     """
                     SELECT uses_count
                     FROM tenant_usage
-                    WHERE email = %s AND usage_date = %s;
+                    WHERE LOWER(email) = %s AND usage_date = %s;
                     """,
                     (clean_email, today_str),
                 )
@@ -363,7 +370,7 @@ def check_and_increment_daily_usage(email: str, tier: str) -> bool:
                         """
                         UPDATE tenant_usage
                         SET uses_count = %s
-                        WHERE email = %s AND usage_date = %s;
+                        WHERE LOWER(email) = %s AND usage_date = %s;
                         """,
                         (current_count + 1, clean_email, today_str),
                     )
@@ -424,7 +431,7 @@ def load_user_history_db(email: str) -> list:
                     """
                     SELECT *
                     FROM tenant_audits
-                    WHERE email = %s
+                    WHERE LOWER(email) = %s
                     ORDER BY timestamp DESC
                     LIMIT 20;
                     """,

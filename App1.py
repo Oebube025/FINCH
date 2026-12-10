@@ -217,7 +217,7 @@ def render_friendly_error(badge_label: str, headline: str, description: str):
 
 
 def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: float, outliers: list) -> dict:
-    """Builds a clean summary payload for the Phase 1 AI CFO backend."""
+    """Builds a clean summary payload for the AI CFO backend."""
     cat_breakdown = {}
     num_cols = cleaned_df.select_dtypes(include=[np.number]).columns.tolist()
     for col in cleaned_df.columns:
@@ -250,55 +250,18 @@ def build_verified_stats(cleaned_df: pd.DataFrame, totals: dict, health_score: f
     }
 
 
-def _generate_direct_cohere_advisory(cohere_key: str, verified_stats: dict, saved_scenarios: list, currency: str) -> tuple[bool, str]:
-    """Direct Cohere fallback when FastAPI BACKEND_API_URL is not configured."""
-    try:
-        import cohere
-        model_name = get_config_value("COHERE_MODEL", "command-a-03-2025")
-        prompt = f"""You are an elite, no-nonsense fractional CFO and startup turnaround specialist with 20 years of experience.
-Analyze the verified financial statistics below and deliver concise, actionable advice grounded strictly in the provided numbers ({currency}).
-
-Structure your response into these four clear markdown sections:
-- **Executive Health Score:** A direct 2-sentence summary of current financial standing.
-- **Top 3 Margin Leaks:** Identify specific categories or cost structures dragging down profitability.
-- **Immediate Cash-Flow Actions:** Give 2 concrete steps the owner can execute this week.
-- **What-If Scenario Critique:** Evaluate the simulation scenario or highlight key sensitivity risks.
-
-VERIFIED DATASET FACT SHEET:
-{json.dumps(verified_stats, indent=1, default=str)}
-
-SAVED WHAT-IF SCENARIOS:
-{json.dumps(saved_scenarios, indent=1) if saved_scenarios else "None provided."}
-"""
-        co = cohere.ClientV2(cohere_key)
-        resp = co.chat(model=model_name, messages=[{"role": "user", "content": prompt}], temperature=0.2)
-        text = (resp.message.content[0].text or "").strip()
-        if text:
-            return True, text
-        return False, "The AI CFO service returned an empty report. Please try again."
-    except Exception:
-        return (
-            False,
-            "We could not generate the AI CFO advisory right now. Please check your AI service settings or try again shortly."
-        )
-
-
 def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios: list, currency: str = "₦") -> tuple[bool, str]:
     """
-    Calls the FastAPI /api/ai-advisory endpoint first, with direct Cohere fallback
-    if BACKEND_API_URL is not set but COHERE_API_KEY is available.
+    Calls the backend /api/ai-advisory endpoint and returns (success, message_or_advisory).
     Never exposes raw HTTP error codes like 429 to the end user.
     """
     backend_url = (get_config_value("BACKEND_API_URL") or get_config_value("FASTAPI_BACKEND_URL")).rstrip("/")
     api_key = get_config_value("BACKEND_SECRET_KEY")
-    cohere_key = get_config_value("COHERE_API_KEY")
 
     if not backend_url or not api_key:
-        if cohere_key:
-            return _generate_direct_cohere_advisory(cohere_key, verified_stats, saved_scenarios, currency)
         return (
             False,
-            "The AI CFO advisory service is not connected yet. Add BACKEND_API_URL and BACKEND_SECRET_KEY (or COHERE_API_KEY) in your app environment/secrets and try again."
+            "The AI CFO backend service is not connected yet. Please configure BACKEND_API_URL and BACKEND_SECRET_KEY in your environment settings and try again."
         )
 
     endpoint = f"{backend_url}/api/ai-advisory"
@@ -320,7 +283,7 @@ def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios:
             advisory = (data.get("advisory") or "").strip()
             if advisory:
                 return True, advisory
-            return False, "The AI CFO service returned an empty report. Please try running the audit again."
+            return False, "The AI CFO backend returned an empty report. Please try running the audit again."
         if resp.status_code == 429:
             return (
                 False,
@@ -333,19 +296,17 @@ def request_ai_cfo_advisory(user_id: str, verified_stats: dict, saved_scenarios:
             )
         return (
             False,
-            "We could not generate the AI CFO advisory right now due to a temporary service issue. Please try again in a moment."
+            "We could not generate the AI CFO advisory right now due to a temporary backend service issue. Please try again shortly."
         )
     except requests.Timeout:
         return (
             False,
-            "The AI CFO advisory took too long to respond. Please try again in a moment."
+            "The AI CFO backend took too long to respond. Please try again in a moment."
         )
     except requests.RequestException:
-        if cohere_key:
-            return _generate_direct_cohere_advisory(cohere_key, verified_stats, saved_scenarios, currency)
         return (
             False,
-            "Unable to reach the AI CFO advisory service right now. Please make sure your backend server is running and try again."
+            "Unable to reach the AI CFO backend service right now. Please confirm your backend URL is running and try again."
         )
     except Exception:
         return (
@@ -359,9 +320,9 @@ apply_finch_theme()
 # Initialize database connection
 db_connected = init_db()
 
-# Master Admin Configuration
+# Master Admin & Payment Gating Configuration
 MASTER_ADMIN_EMAIL = "oebube025@gmail.com"
-PAYMENT_GATEWAY_ENABLED = False  # Keep False until Flutterwave checkout + webhook payment verification is active
+PAYMENT_GATEWAY_ENABLED = False  # Keep False until payment verification is active
 
 PLAN_PRICING = {
     "pro": "₦14,999 / mo",
@@ -369,27 +330,34 @@ PLAN_PRICING = {
 }
 
 
-def is_admin_account(email: str) -> bool:
-    return (email or "").strip().lower() == MASTER_ADMIN_EMAIL.lower()
+def is_admin_account(db_email: str) -> bool:
+    """Checks only the database-backed account email against the master admin account."""
+    clean_email = (db_email or "").strip().lower()
+    return bool(clean_email) and clean_email == MASTER_ADMIN_EMAIL.lower()
 
 
-def resolve_effective_tier(email: str) -> str:
+def resolve_user_tier_from_db(db_email: str, payment_verified: bool = False) -> str:
     """
-    Ensures the Master Admin account is always Enterprise (and synced in Neon),
-    while every non-admin account stays on Free until payment is verified.
+    Syncs and resolves tier from the database account:
+    - Master admin account is automatically enterprise.
+    - Non-admin accounts remain on free unless payment is verified.
     """
-    clean_email = (email or "").strip().lower()
+    clean_email = (db_email or "").strip().lower()
+    if not clean_email:
+        return "free"
+
     if is_admin_account(clean_email):
-        db_tier = (get_user_tier(clean_email) or "").strip().lower()
-        if db_tier != "enterprise":
+        if (get_user_tier(clean_email) or "").strip().lower() != "enterprise":
             update_user_tier(clean_email, "enterprise")
         return "enterprise"
 
-    db_tier = (get_user_tier(clean_email) or "free").strip().lower()
-    if not PAYMENT_GATEWAY_ENABLED and db_tier != "free":
-        update_user_tier(clean_email, "free")
+    stored_tier = (get_user_tier(clean_email) or "free").strip().lower()
+    if stored_tier in ("pro", "enterprise") and not (PAYMENT_GATEWAY_ENABLED and payment_verified):
+        if stored_tier != "free":
+            update_user_tier(clean_email, "free")
         return "free"
-    return db_tier if db_tier in ["free", "pro", "enterprise"] else "free"
+
+    return stored_tier if stored_tier in ("free", "pro", "enterprise") else "free"
 
 
 def render_payment_required_prompt(target_tier: str, user_email: str, is_master_admin: bool):
@@ -405,8 +373,8 @@ def render_payment_required_prompt(target_tier: str, user_email: str, is_master_
             <div class="finch-card-gold">
                 <span class="finch-badge-gold">MASTER ADMIN • ENTERPRISE ACTIVE</span>
                 <div class="finch-muted">
-                    Your Master Admin account is automatically set to <strong style="color:{FINCH_GOLD};">ENTERPRISE</strong>
-                    with full access to all features.
+                    Your database admin account is set to <strong style="color:{FINCH_GOLD};">ENTERPRISE</strong>
+                    with full access.
                 </div>
             </div>
             """,
@@ -423,7 +391,7 @@ def render_payment_required_prompt(target_tier: str, user_email: str, is_master_
             </div>
             <div class="finch-muted">
                 All non-admin accounts must complete payment for <strong style="color:{FINCH_WHITE};">{clean_tier.upper()} ({price_label})</strong>
-                before tier upgrades are unlocked. Automatic tier upgrades remain locked until payment verification is completed.
+                before tier upgrades are unlocked.
             </div>
         </div>
         """,
@@ -553,19 +521,23 @@ if not st.session_state.authenticated:
             if st.button("Sign In", type="primary", use_container_width=True):
                 if not login_input or not login_pass:
                     st.error("Please provide both username/email and password.")
+                elif not db_connected:
+                    st.error("Database connection is unavailable. Please try again once connected.")
                 else:
                     verified_user = verify_user(login_input, login_pass)
                     if verified_user:
-                        resolved_email = get_user_email(verified_user)
-                        if is_admin_account(resolved_email):
-                            update_user_tier(resolved_email, "enterprise")
-                        st.session_state.authenticated = True
-                        st.session_state.username = verified_user
-                        st.session_state.user_email = resolved_email
-                        st.session_state.nav_state = "app"
-                        st.session_state.upgrade_prompt_tier = None
-                        st.success(f"Welcome back, {verified_user}!")
-                        st.rerun()
+                        db_email = get_user_email(verified_user)
+                        if not db_email:
+                            st.error("Could not load your account email from the database. Please contact support.")
+                        else:
+                            resolve_user_tier_from_db(db_email)
+                            st.session_state.authenticated = True
+                            st.session_state.username = verified_user
+                            st.session_state.user_email = db_email
+                            st.session_state.nav_state = "app"
+                            st.session_state.upgrade_prompt_tier = None
+                            st.success(f"Welcome back, {verified_user}!")
+                            st.rerun()
                     else:
                         st.error("Invalid credentials. Please check your username/email or password.")
 
@@ -597,6 +569,8 @@ if not st.session_state.authenticated:
                 st.error("All fields are required to register.")
             elif "@" not in new_email:
                 st.error("Please enter a valid email address.")
+            elif not db_connected:
+                st.error("Database connection is unavailable. Please try again once connected.")
             else:
                 assigned_tier = "enterprise" if is_admin_account(new_email) else "free"
                 success = create_user(new_user, new_email, new_pass, tier=assigned_tier)
@@ -621,7 +595,7 @@ if not st.session_state.authenticated:
 # --- 3. Authenticated Dashboard Experience ---
 user_email = st.session_state.user_email
 is_master_admin = is_admin_account(user_email)
-user_tier = resolve_effective_tier(user_email)
+user_tier = resolve_user_tier_from_db(user_email)
 
 # Sidebar Workspace Controls
 with st.sidebar:
