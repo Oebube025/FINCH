@@ -1,255 +1,164 @@
 """
-analysis.py - FINCH Financial Data Cleaning, KPI Extraction & Outlier Detection
-Safely cleans tabular financial data, computes accurate totals/margins, and flags outliers
-without misinterpreting dates/IDs as currency or fabricating positional differences.
+analysis.py - FINCH Data Analysis, KPI Extraction & Health Scoring Module
 """
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
 
-_REVENUE_KEYWORDS = ("revenue", "sales", "turnover", "inflow", "income", "gross_sales")
-_COST_KEYWORDS = ("cost", "expense", "spend", "outflow", "cogs", "overhead")
-_PROFIT_KEYWORDS = ("net_profit", "net_income", "profit", "earnings", "surplus")
-_NON_NUMERIC_NAME_HINTS = (
-    "date",
-    "time",
-    "year",
-    "month",
-    "day",
-    "id",
-    "code",
-    "ref",
-    "phone",
-    "mobile",
-    "zip",
-    "postal",
-    "account",
-    "status",
-    "category",
-    "description",
-    "name",
+_NON_NUMERIC_HEADER_RE = re.compile(
+    r"\b(id|code|zip|phone|status|email|year|month|day|index|ref|date|time)\b",
+    re.IGNORECASE,
 )
-_DATE_LIKE_RE = r"^\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\s*$"
+_CURRENCY_RE = re.compile(r"[₦$€£¥,\s]")
+_DATE_LIKE_RE = re.compile(r"^\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}")
 
 
-def _norm_col(col: Any) -> str:
-    return str(col).strip().lower().replace(" ", "_").replace("-", "_")
-
-
-def _parse_currency_value(val: Any) -> float:
+def _to_float(val: Any) -> float:
     if val is None or isinstance(val, bool):
-        return np.nan
+        return float("nan")
     if isinstance(val, (int, float, np.number)):
         f = float(val)
-        return np.nan if (np.isnan(f) or np.isinf(f)) else f
-
-    s = str(val).strip()
-    if not s or s.lower() in ("nan", "none", "null", "n/a", "na", "-"):
-        return np.nan
-    if pd.Series([s]).str.match(_DATE_LIKE_RE).iloc[0]:
-        return np.nan
-
-    is_negative = False
-    if s.startswith("(") and s.endswith(")"):
-        is_negative = True
-        s = s[1:-1].strip()
-    elif s.startswith("-"):
-        is_negative = True
-        s = s[1:].strip()
-
-    # Strip common currency symbols, spaces, and thousands separators
-    cleaned = s.replace("$", "").replace("₦", "").replace("€", "").replace("£", "").replace(",", "").replace(" ", "")
-    cleaned = cleaned.replace("(", "").replace(")", "")
-    if not cleaned:
-        return np.nan
-
+        return f if np.isfinite(f) else float("nan")
+    text = str(val).strip()
+    if not text or _DATE_LIKE_RE.match(text):
+        return float("nan")
+    cleaned = _CURRENCY_RE.sub("", text)
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        cleaned = "-" + cleaned[1:-1].strip()
     try:
-        parsed = float(cleaned)
-        if np.isnan(parsed) or np.isinf(parsed):
-            return np.nan
-        return -abs(parsed) if is_negative else parsed
+        f = float(cleaned)
+        return f if np.isfinite(f) else float("nan")
     except ValueError:
-        return np.nan
+        return float("nan")
 
 
 def clean_data(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Cleans a financial DataFrame by normalizing column names, trimming whitespace,
-    and converting currency/numeric columns safely without corrupting dates, IDs, or labels.
-    """
-    if not isinstance(df, pd.DataFrame) or df.empty:
+    """Cleans raw dataframe, strips headers, drops empty rows/columns, and parses numeric columns."""
+    if df is None or df.empty:
         return pd.DataFrame()
 
     out = df.copy()
-    out.columns = [_norm_col(c) if str(c) != "_source_file" else "_source_file" for c in out.columns]
+    out.columns = [str(col).strip() for col in out.columns]
+    out = out.dropna(how="all").dropna(axis=1, how="all")
 
-    for col in list(out.columns):
-        if col == "_source_file":
+    for col in out.columns:
+        if col.startswith("_"):
             continue
-        series = out[col]
-        if pd.api.types.is_numeric_dtype(series):
-            out[col] = pd.to_numeric(series, errors="coerce")
-            continue
-
-        if any(hint in col for hint in _NON_NUMERIC_NAME_HINTS):
-            out[col] = series.astype(str).str.strip().replace({"nan": np.nan, "None": np.nan})
-            continue
-
-        non_empty = series.dropna().astype(str).str.strip()
-        non_empty = non_empty[~non_empty.str.lower().isin(["", "nan", "none", "null", "n/a", "na"])]
-        if non_empty.empty:
-            continue
-
-        parsed_vals = non_empty.map(_parse_currency_value)
-        valid_ratio = float(parsed_vals.notna().mean())
-        if valid_ratio >= 0.6:
-            out[col] = series.map(_parse_currency_value)
-        else:
-            out[col] = series.astype(str).str.strip().replace({"nan": np.nan, "None": np.nan})
+        if pd.api.types.is_numeric_dtype(out[col]):
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+        elif out[col].dtype == object and not _NON_NUMERIC_HEADER_RE.search(col):
+            parsed = out[col].map(_to_float)
+            non_null_orig = out[col].dropna()
+            if len(non_null_orig) > 0 and (parsed.notna().sum() / len(non_null_orig)) >= 0.6:
+                out[col] = parsed
 
     return out
 
 
 def extract_kpis(df: pd.DataFrame) -> Dict[str, Any]:
-    """
-    Extracts totals, profit margin, category breakdown, and trend points from a cleaned DataFrame.
-    Accumulates matching columns rather than overwriting, and avoids arbitrary positional subtraction.
-    """
-    if not isinstance(df, pd.DataFrame) or df.empty:
+    """Extracts total revenue, total costs, net profit, and profit margin from a cleaned DataFrame."""
+    if df is None or df.empty:
         return {
             "total_revenue": 0.0,
             "total_costs": 0.0,
-            "cost_known": False,
             "net_profit": 0.0,
             "profit_margin": 0.0,
-            "revenue_by_category": {},
-            "trend_points": [],
-            "total_rows": 0,
+            "cost_known": False,
         }
 
-    numeric_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c != "_source_file"]
+    num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if not c.startswith("_")]
 
-    rev_cols = [c for c in numeric_cols if any(k in c for k in _REVENUE_KEYWORDS)]
-    cost_cols = [
-        c
-        for c in numeric_cols
-        if any(k in c for k in _COST_KEYWORDS) and "margin" not in c and "pct" not in c and "percent" not in c
-    ]
-    profit_cols = [
-        c
-        for c in numeric_cols
-        if any(k in c for k in _PROFIT_KEYWORDS) and "margin" not in c and "pct" not in c and "percent" not in c
-    ]
+    rev_cols: List[str] = []
+    cost_cols: List[str] = []
+    profit_cols: List[str] = []
 
-    total_revenue = 0.0
-    for c in rev_cols:
-        total_revenue += float(df[c].fillna(0.0).sum())
+    for col in num_cols:
+        low = col.lower()
+        if any(k in low for k in ("revenue", "sales", "inflow", "turnover", "income")):
+            rev_cols.append(col)
+        elif any(k in low for k in ("cost", "expense", "spend", "cogs", "outflow", "fee")):
+            cost_cols.append(col)
+        elif "profit" in low or ("net" in low and "margin" not in low):
+            profit_cols.append(col)
 
-    total_costs = 0.0
-    for c in cost_cols:
-        total_costs += float(df[c].fillna(0.0).sum())
-    cost_known = len(cost_cols) > 0
+    total_revenue = float(df[rev_cols].sum().sum()) if rev_cols else 0.0
+    if not rev_cols and num_cols:
+        for col in num_cols:
+            if not _NON_NUMERIC_HEADER_RE.search(col):
+                total_revenue = float(df[col].sum())
+                break
+
+    cost_known = bool(cost_cols)
+    total_costs = float(df[cost_cols].sum().sum()) if cost_cols else 0.0
 
     if profit_cols:
-        net_profit = 0.0
-        for c in profit_cols:
-            net_profit += float(df[c].fillna(0.0).sum())
-    else:
+        net_profit = float(df[profit_cols].sum().sum())
+    elif cost_known:
         net_profit = total_revenue - total_costs
+    else:
+        net_profit = total_revenue
 
-    total_revenue = round(total_revenue, 2)
-    total_costs = round(total_costs, 2)
-    net_profit = round(net_profit, 2)
-    profit_margin = round((net_profit / total_revenue) * 100.0, 2) if total_revenue != 0.0 else 0.0
-
-    # Category breakdown
-    rev_by_category: Dict[str, float] = {}
-    cat_col = next((c for c in df.columns if "category" in c or "segment" in c or "department" in c), None)
-    amt_col_for_cat = rev_cols[0] if rev_cols else (numeric_cols[0] if numeric_cols else None)
-    if cat_col and amt_col_for_cat:
-        grouped = (
-            df.groupby(df[cat_col].fillna("Uncategorized").astype(str).str.strip(), dropna=False)[amt_col_for_cat]
-            .sum()
-            .sort_values(ascending=False)
-        )
-        for k, v in grouped.head(10).items():
-            label = str(k).strip() or "Uncategorized"
-            rev_by_category[label] = round(float(v or 0.0), 2)
-
-    # Trend points over time if a date column exists
-    trend_points: List[Dict[str, Any]] = []
-    date_col = next((c for c in df.columns if "date" in c or "month" in c or "period" in c), None)
-    if date_col:
-        parsed_dates = pd.to_datetime(df[date_col], errors="coerce")
-        valid_date_mask = parsed_dates.notna()
-        if valid_date_mask.any():
-            temp_trend = pd.DataFrame(
-                {
-                    "period": parsed_dates[valid_date_mask].dt.to_period("M").astype(str),
-                    "revenue": df.loc[valid_date_mask, rev_cols[0]].fillna(0.0) if rev_cols else 0.0,
-                    "cost": df.loc[valid_date_mask, cost_cols[0]].fillna(0.0) if cost_cols else 0.0,
-                }
-            )
-            agg = temp_trend.groupby("period", as_index=False)[["revenue", "cost"]].sum().sort_values("period")
-            for _, r in agg.iterrows():
-                rev_p = round(float(r["revenue"]), 2)
-                cost_p = round(float(r["cost"]), 2)
-                trend_points.append(
-                    {
-                        "period": str(r["period"]),
-                        "revenue": rev_p,
-                        "cost": cost_p,
-                        "net_profit": round(rev_p - cost_p, 2),
-                    }
-                )
+    profit_margin = float((net_profit / total_revenue) * 100.0) if total_revenue != 0.0 else 0.0
 
     return {
-        "total_revenue": total_revenue,
-        "total_costs": total_costs,
+        "total_revenue": round(total_revenue, 2),
+        "total_costs": round(total_costs, 2),
+        "net_profit": round(net_profit, 2),
+        "profit_margin": round(profit_margin, 2),
         "cost_known": cost_known,
-        "net_profit": net_profit,
-        "profit_margin": profit_margin,
-        "revenue_by_category": rev_by_category,
-        "trend_points": trend_points,
-        "total_rows": int(len(df)),
     }
 
 
-def detect_outliers(df: pd.DataFrame) -> List[Dict[str, Any]]:
-    """
-    Detects statistical outliers using the 1.5x IQR rule on numeric columns
-    and returns 1-based row numbers with optional source file metadata.
-    """
-    if not isinstance(df, pd.DataFrame) or df.empty:
+def generate_health_score(df: pd.DataFrame) -> float:
+    """Computes a data health score (0-100) from missingness, duplicates, and margin health."""
+    if df is None or df.empty:
+        return 0.0
+
+    data_cols = [c for c in df.columns if not c.startswith("_")]
+    view_df = df[data_cols] if data_cols else df
+    total_cells = max(1, len(view_df) * max(1, len(view_df.columns)))
+    missing_cells = int(view_df.isna().sum().sum())
+    dup_rows = int(view_df.duplicated().sum())
+
+    missing_penalty = (missing_cells / total_cells) * 40.0
+    dup_penalty = (dup_rows / max(1, len(view_df))) * 30.0
+
+    kpis = extract_kpis(df)
+    margin = float(kpis.get("profit_margin", 0.0) or 0.0)
+    margin_bonus = 15.0 if margin >= 15.0 else (5.0 if margin > 0.0 else -10.0)
+
+    score = 85.0 - missing_penalty - dup_penalty + margin_bonus
+    return round(float(np.clip(score, 0.0, 100.0)), 1)
+
+
+def detect_outliers(df: pd.DataFrame) -> List[str]:
+    """Detects numerical IQR outliers and returns human-readable descriptions."""
+    if df is None or df.empty:
         return []
 
-    outliers: List[Dict[str, Any]] = []
-    numeric_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c != "_source_file"]
+    findings: List[str] = []
+    num_cols = [
+        c for c in df.select_dtypes(include=[np.number]).columns
+        if not c.startswith("_") and not _NON_NUMERIC_HEADER_RE.search(c)
+    ]
 
-    for col in numeric_cols:
-        series = df[col].dropna()
-        if len(series) < 8:
+    for col in num_cols:
+        series = pd.to_numeric(df[col], errors="coerce").dropna()
+        if len(series) < 4:
             continue
         q1 = float(series.quantile(0.25))
         q3 = float(series.quantile(0.75))
         iqr = q3 - q1
         if iqr <= 0:
             continue
-        lower = q1 - 1.5 * iqr
         upper = q3 + 1.5 * iqr
+        lower = q1 - 1.5 * iqr
+        flagged = df[(pd.to_numeric(df[col], errors="coerce") > upper) | (pd.to_numeric(df[col], errors="coerce") < lower)]
+        for idx, row in flagged.iterrows():
+            src = f" [{row['_source_file']}]" if "_source_file" in row and pd.notna(row["_source_file"]) else ""
+            val = float(row[col])
+            findings.append(f"Row {idx + 1}{src}: {col} = {val:,.2f} (outside normal range)")
 
-        flagged = df[(df[col] < lower) | (df[col] > upper)]
-        for pos_idx, (_, row) in enumerate(flagged.head(20).iterrows()):
-            row_number = pos_idx + 1
-            item: Dict[str, Any] = {
-                "row": row_number,
-                "column": col,
-                "value": round(float(row[col]), 2),
-                "reason": f"Outside 1.5x IQR range ({lower:,.2f} to {upper:,.2f})",
-            }
-            if "_source_file" in df.columns:
-                item["source_file"] = str(row.get("_source_file") or "")
-            outliers.append(item)
-
-    return outliers
+    return findings[:20]
