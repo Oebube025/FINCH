@@ -1,15 +1,20 @@
 """
 App1.py - FINCH Spreadsheet Analyzer, Multi-File Reconciler & Executive CFO Suite
 """
+import json
 import os
+import secrets
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
 
+import database as db
 from analysis import clean_data, detect_outliers, extract_kpis, generate_health_score
 from charts_builder import (
     make_live_category_figure,
@@ -46,11 +51,11 @@ DEFAULT_ADMIN_EMAIL = "oebube025@gmail.com"
 
 # Strict FINCH Palette (#0B0F19, #111827, #0CA69F, #ECA953, #EBFFFF)
 FINCH_BG = "#0B0F19"
+FINCH_NAVY = FINCH_BG
 FINCH_SURFACE = "#111827"
 FINCH_TEAL = "#0CA69F"
 FINCH_GOLD = "#ECA953"
 FINCH_WHITE = "#EBFFFF"
-
 
 
 # ---------------------------------------------------------------------------
@@ -138,119 +143,6 @@ def _log_activity(email: str, activity_text: str) -> None:
 # ---------------------------------------------------------------------------
 # FINCH Theme, Intro & Google OAuth Banners
 # ---------------------------------------------------------------------------
-def apply_finch_theme() -> None:
-    st.markdown(
-        f"""
-        <style>
-        .stApp {{
-            background-color: {FINCH_NAVY};
-            color: {FINCH_WHITE};
-        }}
-        [data-testid="stSidebar"] {{
-            background-color: {FINCH_SURFACE};
-            border-right: 1px solid rgba(12, 166, 159, 0.25);
-        }}
-        .finch-hero {{
-            background: linear-gradient(135deg, #0F2544 0%, {FINCH_SURFACE} 100%);
-            border: 1px solid rgba(12, 166, 159, 0.38);
-            border-radius: 16px;
-            padding: 18px 22px;
-            margin-bottom: 16px;
-            box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
-        }}
-        .finch-badge {{
-            display: inline-block;
-            background: rgba(236, 169, 83, 0.16);
-            color: {FINCH_GOLD};
-            border: 1px solid rgba(236, 169, 83, 0.45);
-            border-radius: 999px;
-            padding: 3px 10px;
-            font-size: 0.78rem;
-            font-weight: 700;
-            margin-bottom: 8px;
-        }}
-        .finch-title {{
-            color: {FINCH_WHITE};
-            font-size: 1.75rem;
-            font-weight: 800;
-            margin: 0 0 4px 0;
-        }}
-        .finch-subtitle {{
-            color: #CBD5E1;
-            font-size: 0.94rem;
-            margin: 0;
-        }}
-        .finch-oauth-banner {{
-            background: {FINCH_SURFACE};
-            border: 1px solid rgba(12, 166, 159, 0.5);
-            border-left: 4px solid {FINCH_TEAL};
-            border-radius: 14px;
-            padding: 15px 18px;
-            margin: 8px 0 14px 0;
-            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.24);
-        }}
-        .finch-oauth-banner.signup {{
-            border-left-color: {FINCH_GOLD};
-            border-color: rgba(236, 169, 83, 0.48);
-        }}
-        .finch-oauth-title {{
-            color: {FINCH_WHITE};
-            font-weight: 700;
-            font-size: 1.02rem;
-            margin-bottom: 4px;
-        }}
-        .finch-oauth-sub {{
-            color: #CBD5E1;
-            font-size: 0.88rem;
-            margin-bottom: 11px;
-        }}
-        .finch-oauth-btn {{
-            display: inline-block;
-            background: {FINCH_TEAL};
-            color: {FINCH_NAVY} !important;
-            font-weight: 700;
-            font-size: 0.9rem;
-            padding: 8px 16px;
-            border-radius: 9px;
-            text-decoration: none !important;
-        }}
-        .finch-oauth-btn.signup-btn {{
-            background: {FINCH_GOLD};
-            color: {FINCH_NAVY} !important;
-        }}
-        .finch-kpi-card {{
-            background: {FINCH_SURFACE};
-            border: 1px solid rgba(12, 166, 159, 0.3);
-            border-radius: 14px;
-            padding: 14px 16px;
-            margin-bottom: 10px;
-        }}
-        .finch-kpi-label {{
-            color: #9FB3C8;
-            font-size: 0.8rem;
-            font-weight: 600;
-            text-transform: uppercase;
-        }}
-        .finch-kpi-val {{
-            color: {FINCH_WHITE};
-            font-size: 1.35rem;
-            font-weight: 800;
-            margin-top: 2px;
-        }}
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def render_finch_intro_safe(mode: str = "splash") -> None:
-    if callable(_external_finch_intro):
-        try:
-            _external_finch_intro(mode=mode, height=180 if mode == "banner" else 240, bg=FINCH_NAVY)
-        except Exception:
-            pass
-
-
 def _ensure_oauth_state() -> str:
     if "google_oauth_state" not in st.session_state or not st.session_state["google_oauth_state"]:
         st.session_state["google_oauth_state"] = secrets.token_urlsafe(24)
@@ -287,24 +179,27 @@ def render_google_auth_banner(mode: str = "signin") -> None:
             "Create your FINCH account in one click and sync your profile, tier, and audit history to Neon."
         )
         button_label = "Create account with Google"
-        banner_class = "finch-oauth-banner signup"
-        btn_class = "finch-oauth-btn signup-btn"
+        badge_label = "GOOGLE ACCOUNT SIGN-UP"
+        btn_style = f"background-color:{FINCH_GOLD}; color:{FINCH_BG} !important;"
     else:
         title = "Sign in with Google account"
         subtitle = (
             "Sign in with your Google account to pick up right where you left off in Neon."
         )
         button_label = "Sign in with Google"
-        banner_class = "finch-oauth-banner"
-        btn_class = "finch-oauth-btn"
+        badge_label = "GOOGLE ACCOUNT SIGN-IN"
+        btn_style = f"background-color:{FINCH_TEAL}; color:{FINCH_BG} !important;"
 
     if not cfg["client_id"]:
         st.markdown(
             f"""
-            <div class="{banner_class}">
-                <div class="finch-oauth-title">{title}</div>
-                <div class="finch-oauth-sub">{subtitle}</div>
-                <span style="color:{FINCH_GOLD};font-size:0.84rem;font-weight:600;">
+            <div class="finch-card">
+                <span class="finch-badge-gold">{badge_label}</span>
+                <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.25rem;">
+                    {title}
+                </div>
+                <div class="finch-muted" style="margin-bottom:0.4rem;">{subtitle}</div>
+                <span class="finch-gold-text" style="font-size:0.85rem;">
                     Set GOOGLE_CLIENT_ID in Streamlit secrets to enable Google OAuth.
                 </span>
             </div>
@@ -318,14 +213,20 @@ def render_google_auth_banner(mode: str = "signin") -> None:
 
     st.markdown(
         f"""
-        <div class="{banner_class}">
-            <div class="finch-oauth-title">{title}</div>
-            <div class="finch-oauth-sub">{subtitle}</div>
-            <a href="{auth_url}" target="_self" class="{btn_class}">{button_label}</a>
+        <div class="finch-card">
+            <span class="finch-badge-teal">{badge_label}</span>
+            <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.25rem;">
+                {title}
+            </div>
+            <div class="finch-muted" style="margin-bottom:0.75rem;">{subtitle}</div>
+            <a href="{auth_url}" target="_self" style="display:inline-block; {btn_style} font-weight:700; font-size:0.9rem; padding:0.5rem 1.05rem; border-radius:12px; text-decoration:none !important;">
+                {button_label}
+            </a>
         </div>
         """,
         unsafe_allow_html=True,
     )
+
 
 # ---------------------------------------------------------------------------
 # Google OAuth Callback & Session Management
@@ -369,22 +270,24 @@ def _establish_authenticated_session(
 ) -> None:
     clean_email = (email or "").strip().lower()
     tier = _resolve_user_tier(clean_email, admin_email)
+    resolved_username = username or clean_email.split("@")[0]
     st.session_state["auth_user"] = {
-        "username": username or clean_email.split("@")[0],
+        "username": resolved_username,
         "email": clean_email,
         "tier": tier,
         "auth_provider": auth_provider,
     }
-    st.session_state["user"] = st.session_state["auth_user"]["username"]
-    st.session_state["user_email"] = clean_email
-    st.session_state["user_tier"] = tier
-    st.session_state["auth_provider"] = auth_provider
+    st.session_state.authenticated = True
+    st.session_state.username = resolved_username
+    st.session_state.user_email = clean_email
+    st.session_state.nav_state = "app"
+    st.session_state.upgrade_prompt_tier = None
     st.session_state["google_oauth_state"] = secrets.token_urlsafe(24)
     _log_activity(clean_email, f"Signed in via {auth_provider}")
 
 
 def handle_google_oauth_callback() -> None:
-    if st.session_state.get("auth_user"):
+    if st.session_state.get("authenticated") or st.session_state.get("auth_user"):
         return
 
     qp = st.query_params
@@ -465,7 +368,6 @@ def handle_google_oauth_callback() -> None:
     except Exception as exc:
         _clear_oauth_query_params()
         st.error(f"Google OAuth callback error: {exc}")
-
 
 
 st.set_page_config(
@@ -1019,6 +921,7 @@ def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_te
 
 apply_finch_theme()
 db_connected = init_db()
+handle_google_oauth_callback()
 
 MASTER_ADMIN_EMAIL = "oebube025@gmail.com"
 PAYMENT_GATEWAY_ENABLED = False
@@ -1195,6 +1098,7 @@ if not st.session_state.authenticated:
 
     tab_login, tab_signup = st.tabs(["🔑 Sign In", "📝 Create Account & Choose Tier"])
     with tab_login:
+        render_google_auth_banner(mode="signin")
         st.subheader("Sign In to Your Workspace")
         login_input = st.text_input("Username or Email", key="login_user")
         login_pass = st.text_input("Password", type="password", key="login_pass")
@@ -1216,6 +1120,12 @@ if not st.session_state.authenticated:
                             st.session_state.authenticated = True
                             st.session_state.username = verified_user
                             st.session_state.user_email = db_email
+                            st.session_state["auth_user"] = {
+                                "username": verified_user,
+                                "email": db_email,
+                                "tier": resolve_user_tier_from_db(db_email),
+                                "auth_provider": "local",
+                            }
                             st.session_state.nav_state = "app"
                             st.session_state.upgrade_prompt_tier = None
                             st.rerun()
@@ -1228,6 +1138,7 @@ if not st.session_state.authenticated:
                 st.rerun()
 
     with tab_signup:
+        render_google_auth_banner(mode="signup")
         st.subheader("Create a New Account & Select Your Tier")
         new_user = st.text_input("Choose Username", key="signup_user")
         new_email = st.text_input("Business Email", key="signup_email")
@@ -1304,6 +1215,7 @@ with st.sidebar:
         st.session_state.authenticated = False
         st.session_state.username = ""
         st.session_state.user_email = ""
+        st.session_state.pop("auth_user", None)
         st.session_state.upgrade_prompt_tier = None
         st.session_state.last_advisory_bundle = None
         st.session_state.fp_preview_code = None
