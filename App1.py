@@ -36,12 +36,437 @@ from finch_intro import show_finch_intro
 from reconciler import reconcile_files
 from simulator import run_simulation
 
+try:
+    from finch_intro import show_finch_intro as _external_finch_intro
+except Exception:
+    _external_finch_intro = None
+
+DEFAULT_REDIRECT_URI = "https://finch-ai-data-analyze.streamlit.app"
+DEFAULT_ADMIN_EMAIL = "oebube025@gmail.com"
+
 # Strict FINCH Palette (#0B0F19, #111827, #0CA69F, #ECA953, #EBFFFF)
 FINCH_BG = "#0B0F19"
 FINCH_SURFACE = "#111827"
 FINCH_TEAL = "#0CA69F"
 FINCH_GOLD = "#ECA953"
 FINCH_WHITE = "#EBFFFF"
+
+
+
+# ---------------------------------------------------------------------------
+# Configuration & Neon Database Helpers
+# ---------------------------------------------------------------------------
+def _get_secret_or_env(key: str, default: str = "") -> str:
+    try:
+        if key in st.secrets:
+            val = st.secrets[key]
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except Exception:
+        pass
+    env_val = os.getenv(key, "")
+    return env_val.strip() if env_val else default
+
+
+def _google_oauth_config() -> Dict[str, str]:
+    return {
+        "client_id": _get_secret_or_env("GOOGLE_CLIENT_ID", ""),
+        "client_secret": _get_secret_or_env("GOOGLE_CLIENT_SECRET", ""),
+        "redirect_uri": _get_secret_or_env("GOOGLE_REDIRECT_URI", DEFAULT_REDIRECT_URI),
+        "admin_email": _get_secret_or_env("ADMIN_EMAIL", DEFAULT_ADMIN_EMAIL).strip().lower(),
+    }
+
+
+def _sync_google_user_to_neon(
+    email: str,
+    full_name: str = "",
+    google_sub: str = "",
+    admin_email: str = "",
+) -> Tuple[bool, str, str]:
+    """
+    Calls get_or_create_google_user in database.py and returns (ok, username, canonical_email).
+    """
+    fn = getattr(db, "get_or_create_google_user", None)
+    if not callable(fn):
+        return False, "", ""
+    try:
+        result = fn(email, full_name, google_sub, admin_email)
+        if isinstance(result, tuple) and len(result) >= 3:
+            return bool(result[0]), str(result[1] or ""), str(result[2] or "").strip().lower()
+    except TypeError:
+        try:
+            result = fn(email, full_name, google_sub)
+            if isinstance(result, tuple) and len(result) >= 3:
+                return bool(result[0]), str(result[1] or ""), str(result[2] or "").strip().lower()
+        except Exception as exc:
+            st.error(f"Google account sync failed: {exc}")
+            return False, "", ""
+    except Exception as exc:
+        st.error(f"Google account sync failed: {exc}")
+        return False, "", ""
+    return False, "", ""
+
+
+def _resolve_user_tier(email: str, admin_email: str) -> str:
+    clean_email = (email or "").strip().lower()
+    if admin_email and clean_email == admin_email:
+        if hasattr(db, "update_user_tier"):
+            try:
+                db.update_user_tier(clean_email, "enterprise")
+            except Exception:
+                pass
+        return "enterprise"
+    if clean_email and hasattr(db, "get_user_tier"):
+        try:
+            tier = db.get_user_tier(clean_email)
+            if isinstance(tier, str) and tier.strip():
+                return tier.strip().lower()
+        except Exception:
+            pass
+    return "free"
+
+
+def _log_activity(email: str, activity_text: str) -> None:
+    if not email or not hasattr(db, "log_tenant_activity"):
+        return
+    try:
+        db.log_tenant_activity(email, activity_text)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# FINCH Theme, Intro & Google OAuth Banners
+# ---------------------------------------------------------------------------
+def apply_finch_theme() -> None:
+    st.markdown(
+        f"""
+        <style>
+        .stApp {{
+            background-color: {FINCH_NAVY};
+            color: {FINCH_WHITE};
+        }}
+        [data-testid="stSidebar"] {{
+            background-color: {FINCH_SURFACE};
+            border-right: 1px solid rgba(12, 166, 159, 0.25);
+        }}
+        .finch-hero {{
+            background: linear-gradient(135deg, #0F2544 0%, {FINCH_SURFACE} 100%);
+            border: 1px solid rgba(12, 166, 159, 0.38);
+            border-radius: 16px;
+            padding: 18px 22px;
+            margin-bottom: 16px;
+            box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
+        }}
+        .finch-badge {{
+            display: inline-block;
+            background: rgba(236, 169, 83, 0.16);
+            color: {FINCH_GOLD};
+            border: 1px solid rgba(236, 169, 83, 0.45);
+            border-radius: 999px;
+            padding: 3px 10px;
+            font-size: 0.78rem;
+            font-weight: 700;
+            margin-bottom: 8px;
+        }}
+        .finch-title {{
+            color: {FINCH_WHITE};
+            font-size: 1.75rem;
+            font-weight: 800;
+            margin: 0 0 4px 0;
+        }}
+        .finch-subtitle {{
+            color: #CBD5E1;
+            font-size: 0.94rem;
+            margin: 0;
+        }}
+        .finch-oauth-banner {{
+            background: {FINCH_SURFACE};
+            border: 1px solid rgba(12, 166, 159, 0.5);
+            border-left: 4px solid {FINCH_TEAL};
+            border-radius: 14px;
+            padding: 15px 18px;
+            margin: 8px 0 14px 0;
+            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.24);
+        }}
+        .finch-oauth-banner.signup {{
+            border-left-color: {FINCH_GOLD};
+            border-color: rgba(236, 169, 83, 0.48);
+        }}
+        .finch-oauth-title {{
+            color: {FINCH_WHITE};
+            font-weight: 700;
+            font-size: 1.02rem;
+            margin-bottom: 4px;
+        }}
+        .finch-oauth-sub {{
+            color: #CBD5E1;
+            font-size: 0.88rem;
+            margin-bottom: 11px;
+        }}
+        .finch-oauth-btn {{
+            display: inline-block;
+            background: {FINCH_TEAL};
+            color: {FINCH_NAVY} !important;
+            font-weight: 700;
+            font-size: 0.9rem;
+            padding: 8px 16px;
+            border-radius: 9px;
+            text-decoration: none !important;
+        }}
+        .finch-oauth-btn.signup-btn {{
+            background: {FINCH_GOLD};
+            color: {FINCH_NAVY} !important;
+        }}
+        .finch-kpi-card {{
+            background: {FINCH_SURFACE};
+            border: 1px solid rgba(12, 166, 159, 0.3);
+            border-radius: 14px;
+            padding: 14px 16px;
+            margin-bottom: 10px;
+        }}
+        .finch-kpi-label {{
+            color: #9FB3C8;
+            font-size: 0.8rem;
+            font-weight: 600;
+            text-transform: uppercase;
+        }}
+        .finch-kpi-val {{
+            color: {FINCH_WHITE};
+            font-size: 1.35rem;
+            font-weight: 800;
+            margin-top: 2px;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_finch_intro_safe(mode: str = "splash") -> None:
+    if callable(_external_finch_intro):
+        try:
+            _external_finch_intro(mode=mode, height=180 if mode == "banner" else 240, bg=FINCH_NAVY)
+        except Exception:
+            pass
+
+
+def _ensure_oauth_state() -> str:
+    if "google_oauth_state" not in st.session_state or not st.session_state["google_oauth_state"]:
+        st.session_state["google_oauth_state"] = secrets.token_urlsafe(24)
+    return st.session_state["google_oauth_state"]
+
+
+def build_google_auth_url(state: str, mode: str = "signin") -> str:
+    cfg = _google_oauth_config()
+    params = {
+        "client_id": cfg["client_id"],
+        "redirect_uri": cfg["redirect_uri"],
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "access_type": "online",
+        "prompt": "select_account",
+    }
+    if mode == "signup":
+        params["prompt"] = "select_account"
+    return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
+
+
+def render_google_auth_banner(mode: str = "signin") -> None:
+    """
+    Renders either the 'Sign in with Google account' banner (mode='signin')
+    or the 'Create account with Google' banner (mode='signup').
+    """
+    cfg = _google_oauth_config()
+    is_signup = mode == "signup"
+
+    if is_signup:
+        title = "Create account with Google"
+        subtitle = (
+            "Create your FINCH account in one click and sync your profile, tier, and audit history to Neon."
+        )
+        button_label = "Create account with Google"
+        banner_class = "finch-oauth-banner signup"
+        btn_class = "finch-oauth-btn signup-btn"
+    else:
+        title = "Sign in with Google account"
+        subtitle = (
+            "Sign in with your Google account to pick up right where you left off in Neon."
+        )
+        button_label = "Sign in with Google"
+        banner_class = "finch-oauth-banner"
+        btn_class = "finch-oauth-btn"
+
+    if not cfg["client_id"]:
+        st.markdown(
+            f"""
+            <div class="{banner_class}">
+                <div class="finch-oauth-title">{title}</div>
+                <div class="finch-oauth-sub">{subtitle}</div>
+                <span style="color:{FINCH_GOLD};font-size:0.84rem;font-weight:600;">
+                    Set GOOGLE_CLIENT_ID in Streamlit secrets to enable Google OAuth.
+                </span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return
+
+    state = _ensure_oauth_state()
+    auth_url = build_google_auth_url(state=state, mode=mode)
+
+    st.markdown(
+        f"""
+        <div class="{banner_class}">
+            <div class="finch-oauth-title">{title}</div>
+            <div class="finch-oauth-sub">{subtitle}</div>
+            <a href="{auth_url}" target="_self" class="{btn_class}">{button_label}</a>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+# ---------------------------------------------------------------------------
+# Google OAuth Callback & Session Management
+# ---------------------------------------------------------------------------
+def _post_form_json(url: str, payload: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    encoded = urlencode(payload).encode("utf-8")
+    req = Request(
+        url,
+        data=encoded,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _get_bearer_json(url: str, access_token: str) -> Optional[Dict[str, Any]]:
+    req = Request(
+        url,
+        headers={"Authorization": f"Bearer {access_token}"},
+        method="GET",
+    )
+    with urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _clear_oauth_query_params() -> None:
+    for param_key in ("code", "state", "scope", "authuser", "prompt", "error", "error_description"):
+        if param_key in st.query_params:
+            try:
+                del st.query_params[param_key]
+            except Exception:
+                pass
+
+
+def _establish_authenticated_session(
+    username: str,
+    email: str,
+    auth_provider: str,
+    admin_email: str,
+) -> None:
+    clean_email = (email or "").strip().lower()
+    tier = _resolve_user_tier(clean_email, admin_email)
+    st.session_state["auth_user"] = {
+        "username": username or clean_email.split("@")[0],
+        "email": clean_email,
+        "tier": tier,
+        "auth_provider": auth_provider,
+    }
+    st.session_state["user"] = st.session_state["auth_user"]["username"]
+    st.session_state["user_email"] = clean_email
+    st.session_state["user_tier"] = tier
+    st.session_state["auth_provider"] = auth_provider
+    st.session_state["google_oauth_state"] = secrets.token_urlsafe(24)
+    _log_activity(clean_email, f"Signed in via {auth_provider}")
+
+
+def handle_google_oauth_callback() -> None:
+    if st.session_state.get("auth_user"):
+        return
+
+    qp = st.query_params
+    oauth_error = qp.get("error")
+    if oauth_error:
+        _clear_oauth_query_params()
+        st.error(f"Google sign-in was cancelled or denied ({oauth_error}).")
+        return
+
+    code = qp.get("code")
+    returned_state = qp.get("state")
+    if not code:
+        return
+
+    expected_state = st.session_state.get("google_oauth_state", "")
+    if expected_state and returned_state and returned_state != expected_state:
+        _clear_oauth_query_params()
+        st.error("OAuth state validation failed. Please try signing in with Google again.")
+        return
+
+    cfg = _google_oauth_config()
+    if not cfg["client_id"] or not cfg["client_secret"]:
+        _clear_oauth_query_params()
+        st.error("Google OAuth client credentials are missing in secrets/environment.")
+        return
+
+    try:
+        token_data = _post_form_json(
+            "https://oauth2.googleapis.com/token",
+            {
+                "code": str(code),
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "redirect_uri": cfg["redirect_uri"],
+                "grant_type": "authorization_code",
+            },
+        )
+        access_token = (token_data or {}).get("access_token", "")
+        if not access_token:
+            _clear_oauth_query_params()
+            st.error("Could not retrieve access token from Google.")
+            return
+
+        userinfo = _get_bearer_json(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            access_token,
+        ) or {}
+
+        email = (userinfo.get("email") or "").strip().lower()
+        email_verified = userinfo.get("email_verified", True)
+        full_name = (userinfo.get("name") or "").strip()
+        google_sub = (userinfo.get("sub") or "").strip()
+
+        if not email or not email_verified:
+            _clear_oauth_query_params()
+            st.error("Google did not return a verified email address.")
+            return
+
+        ok, username, canonical_email = _sync_google_user_to_neon(
+            email=email,
+            full_name=full_name,
+            google_sub=google_sub,
+            admin_email=cfg["admin_email"],
+        )
+        _clear_oauth_query_params()
+
+        if not ok:
+            st.error("Could not sync your Google account with Neon.")
+            return
+
+        _establish_authenticated_session(
+            username=username,
+            email=canonical_email or email,
+            auth_provider="google",
+            admin_email=cfg["admin_email"],
+        )
+        st.rerun()
+    except Exception as exc:
+        _clear_oauth_query_params()
+        st.error(f"Google OAuth callback error: {exc}")
+
+
 
 st.set_page_config(
     page_title="FINCH | Executive Financial Intelligence",
