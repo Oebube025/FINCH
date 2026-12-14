@@ -1,9 +1,10 @@
 """
-database.py - FINCH Neon PostgreSQL Data Access & Secure Password Reset Layer
+database.py - FINCH Neon PostgreSQL Data Access, Google OAuth Sync & Password Reset Layer
 """
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import smtplib
 from datetime import date, datetime, timedelta, timezone
@@ -110,7 +111,21 @@ class DatabaseManager:
 db_manager = DatabaseManager()
 
 
-def _ensure_reset_table(cur) -> None:
+def _ensure_oauth_and_reset_columns(cur) -> None:
+    cur.execute("ALTER TABLE tenants ALTER COLUMN password_hash DROP NOT NULL;")
+    cur.execute(
+        """
+        ALTER TABLE tenants
+            ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'local',
+            ADD COLUMN IF NOT EXISTS google_sub TEXT;
+        """
+    )
+    cur.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_tenants_google_sub
+        ON tenants (google_sub);
+        """
+    )
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS password_reset_tokens (
@@ -134,7 +149,7 @@ def _ensure_reset_table(cur) -> None:
 
 
 def init_db() -> bool:
-    """Checks that DATABASE_URL is configured, Neon responds, and reset token table exists."""
+    """Checks that DATABASE_URL is configured, Neon responds, and OAuth/reset columns/tables exist."""
     conn = db_manager.get_connection()
     if not conn:
         return False
@@ -145,13 +160,28 @@ def init_db() -> bool:
                 row = cur.fetchone()
                 if not (row and row.get("ok") == 1):
                     return False
-                _ensure_reset_table(cur)
+                _ensure_oauth_and_reset_columns(cur)
                 return True
     except Exception as e:
         print(f"Neon health check failed: {e}")
         return False
     finally:
         conn.close()
+
+
+def _make_unique_username(cur, base_name: str) -> str:
+    slug = re.sub(r"[^a-z0-9_]+", "_", (base_name or "finch_user").strip().lower()).strip("_")
+    if not slug:
+        slug = "finch_user"
+    candidate = slug[:24]
+    suffix = 1
+    while True:
+        cur.execute("SELECT 1 FROM tenants WHERE LOWER(username) = %s LIMIT 1;", (candidate,))
+        if not cur.fetchone():
+            return candidate
+        suffix_str = f"_{suffix}"
+        candidate = f"{slug[: max(1, 24 - len(suffix_str))]}{suffix_str}"
+        suffix += 1
 
 
 def find_tenant_account(identifier: str) -> Optional[dict]:
@@ -167,7 +197,7 @@ def find_tenant_account(identifier: str) -> Optional[dict]:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, username, email, tier
+                    SELECT id, username, email, tier, auth_provider
                     FROM tenants
                     WHERE LOWER(username) = %s OR LOWER(email) = %s
                     LIMIT 1;
@@ -203,6 +233,7 @@ def create_user(username: str, email: str, password: str, tier: str = "free") ->
     try:
         with conn:
             with conn.cursor() as cur:
+                _ensure_oauth_and_reset_columns(cur)
                 cur.execute(
                     """
                     SELECT username, email
@@ -221,8 +252,8 @@ def create_user(username: str, email: str, password: str, tier: str = "free") ->
                 hashed_pw = _hash_password(password)
                 cur.execute(
                     """
-                    INSERT INTO tenants (username, email, password_hash, tier)
-                    VALUES (%s, %s, %s, %s);
+                    INSERT INTO tenants (username, email, password_hash, tier, auth_provider)
+                    VALUES (%s, %s, %s, %s, 'local');
                     """,
                     (clean_user, clean_email, hashed_pw, clean_tier),
                 )
@@ -274,6 +305,70 @@ def verify_user(username_or_email: str, password: str) -> Optional[str]:
         conn.close()
 
 
+def get_or_create_google_user(
+    email: str,
+    full_name: str = "",
+    google_sub: str = "",
+    admin_email: str = "",
+) -> Tuple[bool, str, str]:
+    """
+    Finds an existing tenant by email or creates a new Google-backed tenant in Neon.
+    Returns: (ok, username, canonical_email)
+    """
+    clean_email = (email or "").strip().lower()
+    if not clean_email or "@" not in clean_email:
+        return False, "", ""
+
+    conn = db_manager.get_connection()
+    if not conn:
+        return False, "", ""
+
+    is_admin = bool(admin_email) and clean_email == admin_email.strip().lower()
+    default_tier = "enterprise" if is_admin else "free"
+
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_oauth_and_reset_columns(cur)
+                cur.execute(
+                    """
+                    SELECT id, username, email, google_sub
+                    FROM tenants
+                    WHERE LOWER(email) = %s
+                    LIMIT 1;
+                    """,
+                    (clean_email,),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    if google_sub and not existing.get("google_sub"):
+                        cur.execute(
+                            "UPDATE tenants SET google_sub = %s WHERE id = %s;",
+                            (google_sub, existing["id"]),
+                        )
+                    return True, str(existing["username"]), str(existing["email"]).strip().lower()
+
+                preferred_base = (
+                    (full_name or "").strip().split()[0]
+                    if (full_name or "").strip()
+                    else clean_email.split("@")[0]
+                )
+                username = _make_unique_username(cur, preferred_base)
+                cur.execute(
+                    """
+                    INSERT INTO tenants (username, email, password_hash, tier, auth_provider, google_sub)
+                    VALUES (%s, %s, NULL, %s, 'google', %s);
+                    """,
+                    (username, clean_email, default_tier, google_sub or None),
+                )
+        return True, username, clean_email
+    except Exception as e:
+        print(f"Google tenant sync error: {e}")
+        return False, "", ""
+    finally:
+        conn.close()
+
+
 def request_password_reset_code(
     username_or_email: str,
     ttl_minutes: int = 15,
@@ -297,7 +392,7 @@ def request_password_reset_code(
     try:
         with conn:
             with conn.cursor() as cur:
-                _ensure_reset_table(cur)
+                _ensure_oauth_and_reset_columns(cur)
                 cur.execute(
                     """
                     SELECT id, username, email, tier
@@ -379,7 +474,7 @@ def reset_user_password(
     try:
         with conn:
             with conn.cursor() as cur:
-                _ensure_reset_table(cur)
+                _ensure_oauth_and_reset_columns(cur)
                 cur.execute(
                     """
                     SELECT id, username, email, tier
@@ -411,7 +506,7 @@ def reset_user_password(
                 if not token_row:
                     return (
                         False,
-                        "No active verification code found. Click 'Send Verification Code' first.",
+                        "No active verification code found. Click 'Send 6-Digit Verification Code' first.",
                     )
 
                 token_id = token_row["id"]
