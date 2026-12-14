@@ -25,6 +25,7 @@ from database import (
     init_db,
     load_scenarios_db,
     load_user_history_db,
+    request_password_reset_code,
     reset_user_password,
     save_audit_history_db,
     update_user_tier,
@@ -665,6 +666,8 @@ if "upgrade_prompt_tier" not in st.session_state:
     st.session_state.upgrade_prompt_tier = None
 if "last_advisory_bundle" not in st.session_state:
     st.session_state.last_advisory_bundle = None
+if "fp_preview_code" not in st.session_state:
+    st.session_state.fp_preview_code = None
 
 # --- 1. Splash ---
 if st.session_state.nav_state == "splash":
@@ -677,7 +680,7 @@ if st.session_state.nav_state == "splash":
             st.rerun()
     st.stop()
 
-# --- 2A. Forgot Password ---
+# --- 2A. Forgot Password (Tier-Agnostic + Account Existence Check + 6-Digit Code) ---
 if not st.session_state.authenticated and st.session_state.nav_state == "forgot_password":
     render_intro_block(mode="banner")
     st.markdown(
@@ -685,41 +688,63 @@ if not st.session_state.authenticated and st.session_state.nav_state == "forgot_
         <div class="finch-card">
             <span class="finch-badge-gold">ACCOUNT RECOVERY</span>
             <h2 style="margin:0.2rem 0 0.35rem 0;">Reset Your FINCH Password</h2>
-            <div class="finch-muted">Verify your account details and set a new password.</div>
+            <div class="finch-muted">
+                Enter your registered username or business email—no tier selection required.
+                First request a 6-digit verification code, then enter the code and your new password.
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
     if not db_connected:
-        render_friendly_error("DATABASE OFFLINE", "Database Connection Unavailable", "Password reset requires a live database connection.")
+        render_friendly_error(
+            "DATABASE OFFLINE",
+            "Database Connection Unavailable",
+            "Password reset requires a live database connection.",
+        )
 
     reset_lookup = st.text_input("Registered Username or Business Email", key="fp_lookup")
-    reset_tier = st.selectbox(
-        "Confirm Account Tier",
-        options=["free", "pro", "enterprise"],
-        format_func=lambda x: {"free": "Free Tier", "pro": "Pro Tier", "enterprise": "Enterprise Tier"}[x],
-        key="fp_tier",
-    )
+
+    if st.button("📩 Send 6-Digit Verification Code", key="fp_send_code"):
+        if not db_connected:
+            st.error("Database connection is unavailable.")
+        else:
+            ok_code, msg_code, preview_code = request_password_reset_code(reset_lookup, ttl_minutes=15)
+            st.session_state.fp_preview_code = preview_code
+            if ok_code:
+                st.success(msg_code)
+            else:
+                st.error(msg_code)
+
+    if st.session_state.fp_preview_code:
+        st.info(
+            f"Verification Code Preview (SMTP not configured): `{st.session_state.fp_preview_code}` "
+            f"(valid for 15 minutes, single-use)"
+        )
+
+    verification_code = st.text_input("6-Digit Verification Code", max_chars=6, key="fp_code")
     new_pw = st.text_input("Create New Password", type="password", key="fp_new_pass")
     confirm_pw = st.text_input("Confirm New Password", type="password", key="fp_confirm_pass")
 
     col_save, col_back = st.columns([1.4, 1])
     with col_save:
-        if st.button("💾 Save New Password", type="primary", use_container_width=True):
-            if not reset_lookup.strip() or not new_pw or not confirm_pw:
-                st.error("Please fill in your username/email and both password fields.")
+        if st.button("💾 Verify Code & Save New Password", type="primary", use_container_width=True):
+            if not reset_lookup.strip() or not verification_code.strip() or not new_pw or not confirm_pw:
+                st.error("Please fill in your username/email, verification code, and both password fields.")
             elif len(new_pw) < 6:
                 st.error("Choose a new password with at least 6 characters.")
             elif new_pw != confirm_pw:
                 st.error("New password and confirmation do not match.")
             else:
-                ok, msg = reset_user_password(reset_lookup, new_pw, expected_tier=reset_tier)
+                ok, msg = reset_user_password(reset_lookup, verification_code, new_pw)
                 if ok:
+                    st.session_state.fp_preview_code = None
                     st.success(msg)
                 else:
                     st.error(msg)
     with col_back:
         if st.button("⬅️ Back to Sign In", use_container_width=True):
+            st.session_state.fp_preview_code = None
             st.session_state.nav_state = "auth"
             st.rerun()
     st.stop()
@@ -773,6 +798,7 @@ if not st.session_state.authenticated:
                         st.error("Invalid credentials.")
         with col_forgot_btn:
             if st.button("Forgot Password", use_container_width=True):
+                st.session_state.fp_preview_code = None
                 st.session_state.nav_state = "forgot_password"
                 st.rerun()
 
@@ -799,10 +825,11 @@ if not st.session_state.authenticated:
                 st.error("Database connection is unavailable.")
             else:
                 assigned_tier = "enterprise" if is_admin_account(new_email) else "free"
-                if create_user(new_user, new_email, new_pass, tier=assigned_tier):
-                    st.success("Account created! You can now sign in.")
+                created_ok, created_msg = create_user(new_user, new_email, new_pass, tier=assigned_tier)
+                if created_ok:
+                    st.success(created_msg)
                 else:
-                    st.error("Registration failed. Username or email may already exist.")
+                    st.error(created_msg)
 
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("⬅️ Back to Welcome Splash"):
@@ -854,6 +881,7 @@ with st.sidebar:
         st.session_state.user_email = ""
         st.session_state.upgrade_prompt_tier = None
         st.session_state.last_advisory_bundle = None
+        st.session_state.fp_preview_code = None
         st.session_state.nav_state = "splash"
         st.rerun()
 
