@@ -4,24 +4,42 @@ Thin API transport layer delegating financial KPI math and Cohere advisory to cf
 """
 import hmac
 import os
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from cfo_engine import (
-    compute_python_financial_kpis,
-    generate_cfo_advisory_payload,
-)
+_APP_DIR = Path(__file__).resolve().parent
+_PROJECT_ROOT = _APP_DIR.parent.parent
+for _candidate in (str(_APP_DIR), str(_PROJECT_ROOT)):
+    if _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
+
+try:
+    from backend.app.cfo_engine import (
+        compute_python_financial_kpis,
+        generate_cfo_advisory_payload,
+    )
+except ModuleNotFoundError:
+    from cfo_engine import (
+        compute_python_financial_kpis,
+        generate_cfo_advisory_payload,
+    )
 
 app = FastAPI(title="FINCH CFO Advisory API", version="1.1.0")
 
 _raw_origins = (os.getenv("ALLOWED_ORIGINS") or "").strip()
-_allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()] if _raw_origins else [
-    "http://localhost:8501",
-    "http://127.0.0.1:8501",
-]
+_allowed_origins = (
+    [o.strip() for o in _raw_origins.split(",") if o.strip()]
+    if _raw_origins
+    else [
+        "http://localhost:8501",
+        "http://127.0.0.1:8501",
+    ]
+)
 _allow_wildcard = len(_allowed_origins) == 1 and _allowed_origins[0] == "*"
 
 app.add_middleware(
