@@ -1,46 +1,84 @@
 """
-simulator.py - FINCH What-If Financial Scenario Simulator (Phase 4 Edition)
+simulator.py - FINCH Financial What-If Scenario Simulator
+Computes deterministic scenario projections without inventing missing margins or costs.
 """
+from typing import Any, Dict, Optional
 
-def run_simulation(totals: dict, revenue_adj_pct: float, cost_adj_pct: float) -> dict:
-    """
-    Simulates adjusted financial performance based on percentage changes 
-    to revenue and operational costs.
-    
-    Args:
-        totals (dict): Dictionary containing base KPI values ('total_revenue', 'total_costs', 'net_profit').
-        revenue_adj_pct (float): Percentage adjustment for revenue (e.g., +10.0 or -5.0).
-        cost_adj_pct (float): Percentage adjustment for costs (e.g., +5.0 or -10.0).
-        
-    Returns:
-        dict: Simulated revenue, costs, net profit, and profit margin.
-    """
-    if not totals:
-        return {
-            "revenue": 0.0,
-            "costs": 0.0,
-            "net_profit": 0.0,
-            "profit_margin": 0.0
-        }
-        
-    base_revenue = totals.get("total_revenue", 0.0)
-    base_costs = totals.get("total_costs", 0.0)
-    
-    # If base_costs wasn't explicitly extracted but total_revenue and net_profit exist, estimate costs
-    if base_costs == 0.0 and base_revenue > 0:
-        net_profit_base = totals.get("net_profit", base_revenue * 0.25)
-        base_costs = max(0.0, base_revenue - net_profit_base)
 
-    # Apply percentage adjustments
-    simulated_revenue = base_revenue * (1 + revenue_adj_pct / 100.0)
-    simulated_costs = base_costs * (1 + cost_adj_pct / 100.0)
-    
-    simulated_net_profit = simulated_revenue - simulated_costs
-    simulated_margin = (simulated_net_profit / simulated_revenue * 100) if simulated_revenue > 0 else 0.0
-    
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        f = float(val)
+        return default if f != f or f in (float("inf"), float("-inf")) else f
+    except (TypeError, ValueError):
+        return default
+
+
+def run_what_if_simulation(
+    totals: Dict[str, Any],
+    rev_pct: float = 0.0,
+    cost_pct: float = 0.0,
+    pricing_pct: float = 0.0,
+    churn_pct: float = 0.0,
+    cash_on_hand: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Applies percentage adjustments to baseline revenue and costs and returns
+    deterministic simulated figures without fabricating missing profit margins.
+    """
+    safe_totals = totals if isinstance(totals, dict) else {}
+
+    base_rev = _safe_float(safe_totals.get("total_revenue"), 0.0)
+    raw_cost = safe_totals.get("total_costs")
+    base_cost = _safe_float(raw_cost, 0.0)
+    cost_known = bool(safe_totals.get("cost_known", raw_cost is not None and _safe_float(raw_cost, 0.0) > 0.0))
+
+    if safe_totals.get("net_profit") is not None:
+        base_profit = _safe_float(safe_totals.get("net_profit"), base_rev - base_cost)
+    else:
+        base_profit = base_rev - base_cost
+
+    r_delta = _safe_float(rev_pct, 0.0) / 100.0
+    c_delta = _safe_float(cost_pct, 0.0) / 100.0
+    p_delta = _safe_float(pricing_pct, 0.0) / 100.0
+    ch_delta = _safe_float(churn_pct, 0.0) / 100.0
+
+    # Combined revenue multiplier: volume/revenue change + pricing uplift - churn drag
+    rev_multiplier = max(0.0, (1.0 + r_delta) * (1.0 + p_delta) * (1.0 - ch_delta))
+    cost_multiplier = max(0.0, 1.0 + c_delta)
+
+    new_rev = round(base_rev * rev_multiplier, 2)
+    new_cost = round(base_cost * cost_multiplier, 2)
+
+    # Preserve explicit net_profit if costs were not provided at all; otherwise compute new_rev - new_cost
+    if cost_known or safe_totals.get("net_profit") is None:
+        new_profit = round(new_rev - new_cost, 2)
+    else:
+        new_profit = round(base_profit * rev_multiplier, 2)
+
+    new_margin = round((new_profit / new_rev) * 100.0, 2) if new_rev != 0.0 else 0.0
+    base_margin = round((base_profit / base_rev) * 100.0, 2) if base_rev != 0.0 else 0.0
+
+    profit_delta = round(new_profit - base_profit, 2)
+    margin_delta = round(new_margin - base_margin, 2)
+
+    cash_val = _safe_float(cash_on_hand, 0.0) if cash_on_hand is not None else None
+    runway_months: Optional[float] = None
+    if cash_val is not None and cash_val > 0 and new_profit < 0:
+        runway_months = round(cash_val / abs(new_profit), 1)
+
     return {
-        "revenue": simulated_revenue,
-        "costs": simulated_costs,
-        "net_profit": simulated_net_profit,
-        "profit_margin": simulated_margin
+        "revenue": new_rev,
+        "costs": new_cost,
+        "cost_known": cost_known,
+        "net_profit": new_profit,
+        "profit_margin": new_margin,
+        "base_revenue": round(base_rev, 2),
+        "base_costs": round(base_cost, 2),
+        "base_net_profit": round(base_profit, 2),
+        "base_profit_margin": base_margin,
+        "profit_delta": profit_delta,
+        "margin_delta": margin_delta,
+        "runway_months": runway_months,
     }

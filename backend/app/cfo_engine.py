@@ -1,24 +1,18 @@
 """
-cfo_engine.py - Deterministic financial math + Cohere structured CFO generator for FINCH
+cfo_engine.py - Deterministic Financial KPI Engine & Grounded Cohere CFO Advisory Layer
+Single source of truth for KPI calculations, missing-data flags, schemas, and advisory generation.
 """
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional
+
 import cohere
-import numpy as np
-import pandas as pd
+
+DEFAULT_COHERE_MODEL = os.getenv("COHERE_MODEL", "command-a-03-2025")
 
 CFO_RESPONSE_SCHEMA: Dict[str, Any] = {
     "type": "object",
-    "additionalProperties": False,
-    "required": [
-        "executive_verdict",
-        "margin_and_cash_diagnosis",
-        "anomalies_and_red_flags",
-        "action_plan_30_60_90",
-        "slide_talking_points",
-        "missing_data_flags",
-    ],
     "properties": {
         "executive_verdict": {"type": "string"},
         "margin_and_cash_diagnosis": {"type": "string"},
@@ -28,218 +22,362 @@ CFO_RESPONSE_SCHEMA: Dict[str, Any] = {
         },
         "action_plan_30_60_90": {
             "type": "object",
-            "additionalProperties": False,
-            "required": ["days_30", "days_60", "days_90"],
             "properties": {
                 "days_30": {"type": "array", "items": {"type": "string"}},
                 "days_60": {"type": "array", "items": {"type": "string"}},
                 "days_90": {"type": "array", "items": {"type": "string"}},
             },
-        },
-        "slide_talking_points": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["slide_title", "key_takeaway"],
-                "properties": {
-                    "slide_title": {"type": "string"},
-                    "key_takeaway": {"type": "string"},
-                },
-            },
+            "required": ["days_30", "days_60", "days_90"],
+            "additionalProperties": False,
         },
         "missing_data_flags": {
             "type": "array",
             "items": {"type": "string"},
         },
+        "slide_talking_points": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "slide_title": {"type": "string"},
+                    "key_takeaway": {"type": "string"},
+                },
+                "required": ["slide_title", "key_takeaway"],
+                "additionalProperties": False,
+            },
+        },
     },
+    "required": [
+        "executive_verdict",
+        "margin_and_cash_diagnosis",
+        "anomalies_and_red_flags",
+        "action_plan_30_60_90",
+        "missing_data_flags",
+        "slide_talking_points",
+    ],
+    "additionalProperties": False,
 }
 
 
+def _get_cohere_api_key() -> str:
+    val = os.getenv("COHERE_API_KEY", "").strip()
+    if val:
+        return val
+    try:
+        import streamlit as st
+        if "COHERE_API_KEY" in st.secrets:
+            return str(st.secrets["COHERE_API_KEY"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        f = float(val)
+        return default if f != f or f in (float("inf"), float("-inf")) else f
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_json_object(raw_text: str) -> Dict[str, Any]:
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.IGNORECASE)
+    candidate = fenced.group(1).strip() if fenced else text
+    try:
+        parsed = json.loads(candidate)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            try:
+                parsed = json.loads(candidate[start : end + 1])
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                return {}
+        return {}
+
+
 def compute_python_financial_kpis(
-    verified_stats: Dict[str, Any],
-    saved_scenarios: Optional[List[Dict[str, Any]]] = None,
+    records: List[Dict[str, Any]],
+    currency: str = "₦",
     cash_on_hand: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Computes exact financial ratios, variances, and concentration metrics in Python."""
-    totals = verified_stats.get("totals") or {}
-    meta = verified_stats.get("metadata") or {}
-    rev_by_cat = verified_stats.get("revenue_by_category") or {}
-    trend_points = (verified_stats.get("trend") or {}).get("points") or []
+    """
+    Computes exact financial totals, category breakdowns, trend series, and missing-data flags
+    deterministically in Python before any LLM call.
+    """
+    safe_records = [r for r in (records or []) if isinstance(r, dict)]
+    total_rows = len(safe_records)
 
-    revenue = float(totals.get("total_revenue") or 0.0)
-    costs = float(totals.get("total_costs") or 0.0)
-    net_profit = float(totals.get("net_profit") if totals.get("net_profit") is not None else (revenue - costs))
-    net_margin_pct = round((net_profit / revenue) * 100.0, 2) if revenue > 0 else 0.0
-    cost_to_revenue_pct = round((costs / revenue) * 100.0, 2) if revenue > 0 else 0.0
+    total_revenue = 0.0
+    total_costs = 0.0
+    explicit_profit_sum = 0.0
+    has_explicit_profit = False
+    cost_known = False
 
-    missing_flags: List[str] = list(verified_stats.get("warnings") or [])
-    if revenue <= 0:
-        missing_flags.append("Total revenue is missing or zero in the dataset.")
-    if costs <= 0 and not bool(totals.get("cost_known")):
-        missing_flags.append("Total expenses/costs are missing or zero; margin and burn calculations are partial.")
+    rev_by_cat: Dict[str, float] = {}
+    period_totals: Dict[str, Dict[str, float]] = {}
 
-    monthly_burn = round(max(0.0, costs - revenue), 2) if costs > revenue else 0.0
-    runway_months: Optional[float] = None
-    if cash_on_hand is not None and cash_on_hand >= 0:
-        runway_months = round(cash_on_hand / monthly_burn, 1) if monthly_burn > 0 else None
-    else:
-        missing_flags.append("Cash balance on hand is not provided; runway months cannot be calculated.")
+    for row in safe_records:
+        rev = _safe_float(row.get("revenue"), 0.0)
+        cost = _safe_float(row.get("cost"), 0.0)
+        if row.get("cost") is not None and row.get("cost") != "":
+            cost_known = True
 
-    # Period-over-period variance if trend points exist
-    pop_variance: Dict[str, Any] = {"available": False}
-    if isinstance(trend_points, list) and len(trend_points) >= 2:
-        p_prev = trend_points[-2]
-        p_curr = trend_points[-1]
-        v_prev = float(p_prev.get("value") or p_prev.get("revenue") or 0.0)
-        v_curr = float(p_curr.get("value") or p_curr.get("revenue") or 0.0)
-        diff = round(v_curr - v_prev, 2)
-        pct_diff = round((diff / abs(v_prev)) * 100.0, 2) if v_prev != 0 else None
-        pop_variance = {
-            "available": True,
-            "previous_period": str(p_prev.get("period") or p_prev.get("label") or "Previous"),
-            "current_period": str(p_curr.get("period") or p_curr.get("label") or "Current"),
-            "previous_value": round(v_prev, 2),
-            "current_value": round(v_curr, 2),
-            "delta": diff,
-            "pct_change": pct_diff,
+        total_revenue += rev
+        total_costs += cost
+
+        if row.get("profit") is not None and row.get("profit") != "":
+            explicit_profit_sum += _safe_float(row.get("profit"), 0.0)
+            has_explicit_profit = True
+
+        cat = str(row.get("category") or "Uncategorized").strip() or "Uncategorized"
+        if rev != 0.0:
+            rev_by_cat[cat] = round(rev_by_cat.get(cat, 0.0) + rev, 2)
+
+        raw_date = str(row.get("date") or "").strip()
+        if raw_date:
+            period = raw_date[:7] if len(raw_date) >= 7 else raw_date
+            entry = period_totals.setdefault(period, {"revenue": 0.0, "cost": 0.0})
+            entry["revenue"] = round(entry["revenue"] + rev, 2)
+            entry["cost"] = round(entry["cost"] + cost, 2)
+
+    net_profit = round(explicit_profit_sum if has_explicit_profit else (total_revenue - total_costs), 2)
+    profit_margin = round((net_profit / total_revenue) * 100.0, 2) if total_revenue != 0.0 else 0.0
+    cost_ratio = round((total_costs / total_revenue) * 100.0, 2) if total_revenue != 0.0 else 0.0
+
+    sorted_cats = dict(sorted(rev_by_cat.items(), key=lambda kv: kv[1], reverse=True)[:10])
+    trend_points = [
+        {
+            "period": p,
+            "revenue": vals["revenue"],
+            "cost": vals["cost"],
+            "net_profit": round(vals["revenue"] - vals["cost"], 2),
         }
-    else:
-        missing_flags.append("Period-over-period time series points were not supplied.")
+        for p, vals in sorted(period_totals.items(), key=lambda kv: kv[0])
+    ]
 
-    # Category concentration risk
-    concentration: Dict[str, Any] = {"available": False}
-    if isinstance(rev_by_cat, dict) and rev_by_cat:
-        sorted_cats = sorted(
-            ((str(k), float(v or 0.0)) for k, v in rev_by_cat.items()),
-            key=lambda item: item[1],
-            reverse=True,
-        )
-        cat_sum = sum(v for _, v in sorted_cats)
-        if cat_sum > 0 and sorted_cats:
-            top_name, top_val = sorted_cats[0]
-            concentration = {
-                "available": True,
-                "top_category": top_name,
-                "top_category_value": round(top_val, 2),
-                "top_category_share_pct": round((top_val / cat_sum) * 100.0, 2),
-                "top_3_categories": [
-                    {"name": k, "value": round(v, 2), "share_pct": round((v / cat_sum) * 100.0, 2)}
-                    for k, v in sorted_cats[:3]
-                ],
-            }
+    cash_val = _safe_float(cash_on_hand, 0.0) if cash_on_hand is not None else None
+    monthly_burn = max(0.0, total_costs - total_revenue)
+    runway_months: Optional[float] = None
+    if cash_val is not None:
+        if monthly_burn > 0:
+            runway_months = round(cash_val / monthly_burn, 1)
+        elif net_profit < 0 and total_rows > 0:
+            avg_monthly_loss = abs(net_profit) / max(1, len(trend_points) or 1)
+            runway_months = round(cash_val / avg_monthly_loss, 1) if avg_monthly_loss > 0 else None
+
+    missing_flags: List[str] = []
+    if total_rows == 0:
+        missing_flags.append("No transaction rows were provided for KPI calculation.")
+    if not cost_known:
+        missing_flags.append("Cost/expense values were not explicitly identified; net profit may reflect revenue-only figures.")
+    if not sorted_cats:
+        missing_flags.append("No category column or non-zero category revenues were detected.")
+    if len(trend_points) < 2:
+        missing_flags.append("Fewer than 2 time periods were detected; multi-period trend analysis is limited.")
+    if cash_val is None:
+        missing_flags.append("Cash on hand was not provided; exact cash runway cannot be computed.")
 
     return {
-        "metadata": meta,
-        "kpis": {
-            "total_revenue": round(revenue, 2),
-            "total_costs": round(costs, 2),
-            "net_profit": round(net_profit, 2),
-            "net_margin_pct": net_margin_pct,
-            "cost_to_revenue_pct": cost_to_revenue_pct,
-            "monthly_net_burn": monthly_burn,
-            "cash_on_hand": cash_on_hand,
-            "estimated_runway_months": runway_months,
+        "currency": currency,
+        "totals": {
+            "total_revenue": round(total_revenue, 2),
+            "total_costs": round(total_costs, 2),
+            "cost_known": cost_known,
+            "net_profit": net_profit,
+            "profit_margin": profit_margin,
+            "cost_ratio": cost_ratio,
         },
-        "period_over_period": pop_variance,
-        "concentration": concentration,
-        "anomalies": verified_stats.get("anomalies") or [],
-        "saved_scenarios_count": len(saved_scenarios or []),
+        "metadata": {
+            "total_rows": total_rows,
+            "periods_count": len(trend_points),
+        },
+        "revenue_by_category": sorted_cats,
+        "trend": {"points": trend_points},
+        "cash_on_hand": cash_val,
+        "runway_months": runway_months,
         "missing_data_flags": missing_flags,
     }
 
 
+def _normalize_structured_payload(
+    raw_obj: Dict[str, Any],
+    kpis: Dict[str, Any],
+) -> Dict[str, Any]:
+    totals = kpis.get("totals") or {}
+    cur = kpis.get("currency") or "₦"
+    rev = _safe_float(totals.get("total_revenue"), 0.0)
+    profit = _safe_float(totals.get("net_profit"), 0.0)
+    margin = _safe_float(totals.get("profit_margin"), 0.0)
+
+    default_verdict = (
+        f"Recorded revenue is {cur}{rev:,.2f} with net profit of {cur}{profit:,.2f} "
+        f"({margin:.1f}% margin) across {kpis.get('metadata', {}).get('total_rows', 0):,} rows."
+    )
+    default_diag = (
+        f"Costs represent { _safe_float(totals.get('cost_ratio'), 0.0):.1f}% of revenue. "
+        + (
+            f"Estimated cash runway is {kpis['runway_months']} months."
+            if kpis.get("runway_months") is not None
+            else "Provide cash on hand and recurring monthly spend to estimate runway."
+        )
+    )
+
+    plan_raw = raw_obj.get("action_plan_30_60_90") if isinstance(raw_obj.get("action_plan_30_60_90"), dict) else {}
+
+    def _str_list(val: Any, fallback: List[str]) -> List[str]:
+        if isinstance(val, list):
+            cleaned = [str(x).strip() for x in val if str(x).strip()]
+            if cleaned:
+                return cleaned
+        return fallback
+
+    combined_missing = _str_list(raw_obj.get("missing_data_flags"), [])
+    for flag in kpis.get("missing_data_flags") or []:
+        if flag not in combined_missing:
+            combined_missing.append(flag)
+
+    talking_points_raw = raw_obj.get("slide_talking_points")
+    talking_points: List[Dict[str, str]] = []
+    if isinstance(talking_points_raw, list):
+        for item in talking_points_raw:
+            if isinstance(item, dict):
+                stitle = str(item.get("slide_title") or "").strip()
+                stake = str(item.get("key_takeaway") or "").strip()
+                if stitle or stake:
+                    talking_points.append({"slide_title": stitle or "Key Insight", "key_takeaway": stake})
+
+    if not talking_points:
+        talking_points = [
+            {"slide_title": "Executive Snapshot", "key_takeaway": default_verdict},
+            {"slide_title": "Margin & Cash", "key_takeaway": default_diag},
+        ]
+
+    return {
+        "executive_verdict": str(raw_obj.get("executive_verdict") or "").strip() or default_verdict,
+        "margin_and_cash_diagnosis": str(raw_obj.get("margin_and_cash_diagnosis") or "").strip() or default_diag,
+        "anomalies_and_red_flags": _str_list(
+            raw_obj.get("anomalies_and_red_flags"),
+            ["Review top expense categories and unusual transaction amounts for supporting documentation."],
+        ),
+        "action_plan_30_60_90": {
+            "days_30": _str_list(
+                plan_raw.get("days_30"),
+                ["Reconcile key ledger entries and verify missing cost or category fields."],
+            ),
+            "days_60": _str_list(
+                plan_raw.get("days_60"),
+                ["Tighten high-spend categories and accelerate receivables collection."],
+            ),
+            "days_90": _str_list(
+                plan_raw.get("days_90"),
+                ["Review margin progress against targets and build a dedicated cash reserve."],
+            ),
+        },
+        "missing_data_flags": combined_missing,
+        "slide_talking_points": talking_points,
+    }
+
+
 def generate_grounded_cfo_report(
-    verified_stats: Dict[str, Any],
-    saved_scenarios: Optional[List[Dict[str, Any]]] = None,
+    records: List[Dict[str, Any]],
     currency: str = "₦",
     cash_on_hand: Optional[float] = None,
-    deep_committee: bool = False,
+    context_note: str = "",
+    model: str = DEFAULT_COHERE_MODEL,
 ) -> Dict[str, Any]:
     """
-    Generates a grounded CFO report using Cohere Chat v2 structured JSON schema.
-    Uses 1 pass by default to protect free-tier quotas; runs multi-pass committee only when deep_committee=True.
+    Two-pass CFO report generator:
+      Pass 1: Deterministic Python KPI calculation.
+      Pass 2: Grounded Cohere structured JSON generation using only computed facts.
     """
-    api_key = (os.getenv("COHERE_API_KEY") or "").strip()
-    if not api_key:
-        raise RuntimeError("COHERE_API_KEY is not configured on the backend.")
+    kpis = compute_python_financial_kpis(records=records, currency=currency, cash_on_hand=cash_on_hand)
+    api_key = _get_cohere_api_key()
 
-    computed_payload = compute_python_financial_kpis(
-        verified_stats=verified_stats,
-        saved_scenarios=saved_scenarios,
-        cash_on_hand=cash_on_hand,
-    )
+    if not api_key:
+        structured = _normalize_structured_payload({}, kpis)
+        return {
+            "kpis": kpis,
+            "structured_advisory": structured,
+            "advisory_text": (
+                f"**Executive Verdict:** {structured['executive_verdict']}\n\n"
+                f"**Margin & Cash Diagnosis:** {structured['margin_and_cash_diagnosis']}"
+            ),
+            "ai_generated": False,
+        }
 
     client = cohere.ClientV2(api_key=api_key)
-    models = [
-        (os.getenv("COHERE_MODEL") or "command-a-03-2025").strip(),
-        "command-r7b-12-2024",
-    ]
-
-    system_instruction = (
-        f"You are FINCH's fractional CFO. Currency symbol: {currency}. "
-        "Ground every statement strictly in COMPUTED_FINANCE_DATA. "
-        "Never invent numbers, dates, categories, or cash balances not present in COMPUTED_FINANCE_DATA. "
-        "Copy relevant items from missing_data_flags into missing_data_flags and state where data is missing."
+    prompt = (
+        "You are FINCH, an executive CFO advisor for SMEs. "
+        "Use ONLY the verified Python financial facts below. Do not invent numbers or claim missing fields exist.\n\n"
+        f"Verified KPIs & Facts:\n{json.dumps(kpis, indent=2)}\n\n"
+        f"Additional Context: {context_note or 'None provided.'}\n\n"
+        "Return a valid JSON object matching the required schema."
     )
 
-    def _call_schema_pass(user_prompt: str) -> Dict[str, Any]:
-        last_err: Optional[Exception] = None
-        for m in models:
-            if not m:
-                continue
-            try:
-                res = client.chat(
-                    model=m,
-                    temperature=0.2,
-                    messages=[
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    response_format={
-                        "type": "json_object",
-                        "json_schema": CFO_RESPONSE_SCHEMA,
-                    },
-                )
-                raw_text = res.message.content[0].text
-                parsed = json.loads(raw_text)
-                if isinstance(parsed, dict):
-                    return parsed
-            except Exception as exc:
-                last_err = exc
-        raise RuntimeError(f"Cohere structured generation failed: {last_err}")
+    try:
+        response = client.chat(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            response_format={
+                "type": "json_object",
+                "json_schema": CFO_RESPONSE_SCHEMA,
+            },
+            temperature=0.2,
+        )
+        raw_content = ""
+        if getattr(response, "message", None) and getattr(response.message, "content", None):
+            for block in response.message.content:
+                if getattr(block, "text", None):
+                    raw_content += block.text
+        parsed_obj = _extract_json_object(raw_content)
+        structured = _normalize_structured_payload(parsed_obj, kpis)
+        ai_generated = bool(parsed_obj)
+    except Exception as e:
+        print(f"Cohere CFO generation fallback: {e}")
+        structured = _normalize_structured_payload({}, kpis)
+        ai_generated = False
 
-    base_prompt = (
-        "Analyze this deterministic financial payload and return JSON matching the schema:\n"
-        f"{json.dumps(computed_payload, indent=2)}"
+    red_flags_md = "\n".join(f"- {item}" for item in structured["anomalies_and_red_flags"])
+    p30_md = "\n".join(f"- {item}" for item in structured["action_plan_30_60_90"]["days_30"])
+    p60_md = "\n".join(f"- {item}" for item in structured["action_plan_30_60_90"]["days_60"])
+    p90_md = "\n".join(f"- {item}" for item in structured["action_plan_30_60_90"]["days_90"])
+
+    advisory_text = (
+        f"### Executive Verdict\n{structured['executive_verdict']}\n\n"
+        f"### Margin & Cash Diagnosis\n{structured['margin_and_cash_diagnosis']}\n\n"
+        f"### Anomalies & Red Flags\n{red_flags_md}\n\n"
+        f"### 30 / 60 / 90-Day Action Plan\n"
+        f"**First 30 Days:**\n{p30_md}\n\n"
+        f"**Days 31–60:**\n{p60_md}\n\n"
+        f"**Days 61–90:**\n{p90_md}"
     )
 
-    if not deep_committee:
-        return _call_schema_pass(base_prompt)
-
-    # Optional 3-pass CFO Committee when explicitly toggled on
-    pass1_diagnostic = _call_schema_pass(
-        "PASS 1 (Diagnostic & Variance Analyst): Focus on margin health, period variances, concentration, and anomalies.\n"
-        f"{json.dumps(computed_payload, indent=2)}"
-    )
-    pass2_scenarios = _call_schema_pass(
-        "PASS 2 (Scenario & Risk Strategist): Build practical 30/60/90-day levers and risk mitigations grounded in data.\n"
-        f"COMPUTED_DATA:\n{json.dumps(computed_payload, indent=2)}\n"
-        f"DIAGNOSTIC_DRAFT:\n{json.dumps(pass1_diagnostic, indent=2)}"
-    )
-    return _call_schema_pass(
-        "PASS 3 (Board & Deck Presenter): Synthesize the clearest executive verdict, diagnosis, anomalies, "
-        "30/60/90-day plan, slide talking points, and missing data flags.\n"
-        f"COMPUTED_DATA:\n{json.dumps(computed_payload, indent=2)}\n"
-        f"PASS_1:\n{json.dumps(pass1_diagnostic, indent=2)}\n"
-        f"PASS_2:\n{json.dumps(pass2_scenarios, indent=2)}"
-    )
-
-
-def build_data_health_summary_from_df(df: pd.DataFrame) -> Dict[str, Any]:
-    """Helper for optional DataFrame inspection on the backend."""
     return {
-        "rows": int(len(df)),
-        "columns": int(len(df.columns)),
-        "numeric_columns": df.select_dtypes(include=[np.number]).columns.tolist(),
+        "kpis": kpis,
+        "structured_advisory": structured,
+        "advisory_text": advisory_text,
+        "ai_generated": ai_generated,
     }
+
+
+def generate_cfo_advisory_payload(
+    records: List[Dict[str, Any]],
+    currency: str = "₦",
+    cash_on_hand: Optional[float] = None,
+    context_note: str = "",
+) -> Dict[str, Any]:
+    """Convenience wrapper used by API endpoints and callers needing the full advisory payload."""
+    return generate_grounded_cfo_report(
+        records=records,
+        currency=currency,
+        cash_on_hand=cash_on_hand,
+        context_note=context_note,
+    )

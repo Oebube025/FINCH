@@ -41,11 +41,6 @@ from finch_intro import show_finch_intro
 from reconciler import reconcile_files
 from simulator import run_simulation
 
-try:
-    from finch_intro import show_finch_intro as _external_finch_intro
-except Exception:
-    _external_finch_intro = None
-
 DEFAULT_REDIRECT_URI = "https://finch-ai-data-analyze.streamlit.app"
 DEFAULT_ADMIN_EMAIL = "oebube025@gmail.com"
 
@@ -56,6 +51,13 @@ FINCH_SURFACE = "#111827"
 FINCH_TEAL = "#0CA69F"
 FINCH_GOLD = "#ECA953"
 FINCH_WHITE = "#EBFFFF"
+
+st.set_page_config(
+    page_title="FINCH | Executive Financial Intelligence",
+    page_icon="🦅",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -71,6 +73,19 @@ def _get_secret_or_env(key: str, default: str = "") -> str:
         pass
     env_val = os.getenv(key, "")
     return env_val.strip() if env_val else default
+
+
+def get_config_value(key: str, default: str = "") -> str:
+    """Reads configuration from environment variables first, then Streamlit secrets."""
+    val = os.getenv(key)
+    if val and str(val).strip():
+        return str(val).strip()
+    try:
+        if key in st.secrets and str(st.secrets[key]).strip():
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return default
 
 
 def _google_oauth_config() -> Dict[str, str]:
@@ -303,9 +318,9 @@ def handle_google_oauth_callback() -> None:
         return
 
     expected_state = st.session_state.get("google_oauth_state", "")
-    if expected_state and returned_state and returned_state != expected_state:
+    if not expected_state or not returned_state or returned_state != expected_state:
         _clear_oauth_query_params()
-        st.error("OAuth state validation failed. Please try signing in with Google again.")
+        st.error("OAuth state validation failed or session expired. Please try signing in with Google again.")
         return
 
     cfg = _google_oauth_config()
@@ -368,27 +383,6 @@ def handle_google_oauth_callback() -> None:
     except Exception as exc:
         _clear_oauth_query_params()
         st.error(f"Google OAuth callback error: {exc}")
-
-
-st.set_page_config(
-    page_title="FINCH | Executive Financial Intelligence",
-    page_icon="🦅",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-
-def get_config_value(key: str, default: str = "") -> str:
-    """Reads configuration from environment variables first, then Streamlit secrets."""
-    val = os.getenv(key)
-    if val and str(val).strip():
-        return str(val).strip()
-    try:
-        if key in st.secrets and str(st.secrets[key]).strip():
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return default
 
 
 def apply_finch_theme() -> None:
@@ -620,7 +614,7 @@ def extract_live_chart_series(cleaned_df: pd.DataFrame) -> Dict[str, Any]:
     }
 
 
-def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict) -> None:
+def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict, currency: str = "₦") -> None:
     """Renders live claymorphic charts for the CFO audit brief using charts_builder."""
     series = extract_live_chart_series(cleaned_df)
     cat_df: pd.DataFrame = series["cat_df"]
@@ -639,7 +633,7 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict) -> None:
     c_left, c_right = st.columns(2)
     with c_left:
         st.markdown("**Money Coming In by Category**")
-        fig_cat = make_live_category_figure(series["rev_by_cat"], currency="₦")
+        fig_cat = make_live_category_figure(series["rev_by_cat"], currency=currency)
         if fig_cat is not None:
             st.plotly_chart(fig_cat, use_container_width=True)
         elif not cat_df.empty:
@@ -649,19 +643,19 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict) -> None:
                 "No category column was detected in this file. "
                 "Showing overall Money Coming In, Money Kept, and Total Spending instead."
             )
-            fig_ov = make_live_overview_figure(rev, costs, profit, currency="₦")
+            fig_ov = make_live_overview_figure(rev, costs, profit, currency=currency)
             if fig_ov is not None:
                 st.plotly_chart(fig_ov, use_container_width=True)
             else:
                 overview_df = pd.DataFrame(
-                    {"Amount (₦)": [rev, profit, costs]},
+                    {f"Amount ({currency})": [rev, profit, costs]},
                     index=["Money Coming In", "Money Kept", "Total Spending"],
                 )
                 st.bar_chart(overview_df, height=260)
 
     with c_right:
         st.markdown("**How Money Moves Month by Month**")
-        fig_trend = make_live_trend_figure(series["trend_points"], currency="₦")
+        fig_trend = make_live_trend_figure(series["trend_points"], currency=currency)
         if fig_trend is not None:
             st.plotly_chart(fig_trend, use_container_width=True)
         elif not trend_df.empty and len(trend_df) >= 2:
@@ -672,7 +666,13 @@ def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict) -> None:
             )
 
 
-def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_adj: int) -> None:
+def render_live_what_if_chart(
+    totals: dict,
+    sim_res: dict,
+    rev_adj: int,
+    cost_adj: int,
+    currency: str = "₦",
+) -> None:
     base_rev = float(totals.get("total_revenue", 0.0) or 0.0)
     base_cost = float(totals.get("total_costs", 0.0) or 0.0)
     base_profit = float(totals.get("net_profit", 0.0) or 0.0)
@@ -692,7 +692,7 @@ def render_live_what_if_chart(totals: dict, sim_res: dict, rev_adj: int, cost_ad
         sim_cost=sim_cost,
         sim_profit=sim_profit,
         scenario_label=label,
-        currency="₦",
+        currency=currency,
     )
     if fig_wi is not None:
         st.plotly_chart(fig_wi, use_container_width=True)
@@ -720,6 +720,8 @@ def build_verified_stats(
         if recon_summary
         else (int(cleaned_df.duplicated().sum()) if not cleaned_df.empty else 0)
     )
+    cost_val = float(totals.get("total_costs", 0.0) or 0.0)
+    cost_known = bool(totals.get("cost_known", False) or cost_val > 0)
     return {
         "metadata": {
             "total_rows": int(len(cleaned_df)),
@@ -731,10 +733,10 @@ def build_verified_stats(
         },
         "totals": {
             "total_revenue": float(totals.get("total_revenue", 0.0) or 0.0),
-            "total_costs": float(totals.get("total_costs", 0.0) or 0.0),
+            "total_costs": cost_val,
             "net_profit": float(totals.get("net_profit", 0.0) or 0.0),
             "profit_margin": float(totals.get("profit_margin", 0.0) or 0.0),
-            "cost_known": bool(float(totals.get("total_costs", 0.0) or 0.0) > 0),
+            "cost_known": cost_known,
         },
         "revenue_by_category": series["rev_by_cat"],
         "trend": {"points": series["trend_points"]},
@@ -996,6 +998,10 @@ if "last_advisory_bundle" not in st.session_state:
     st.session_state.last_advisory_bundle = None
 if "fp_preview_code" not in st.session_state:
     st.session_state.fp_preview_code = None
+if "generated_deck_bytes" not in st.session_state:
+    st.session_state.generated_deck_bytes = None
+if "generated_deck_name" not in st.session_state:
+    st.session_state.generated_deck_name = None
 
 # --- 1. Splash ---
 if st.session_state.nav_state == "splash":
@@ -1116,14 +1122,14 @@ if not st.session_state.authenticated:
                         if not db_email:
                             st.error("Could not load your account email from the database.")
                         else:
-                            resolve_user_tier_from_db(db_email)
+                            resolved_tier = resolve_user_tier_from_db(db_email)
                             st.session_state.authenticated = True
                             st.session_state.username = verified_user
                             st.session_state.user_email = db_email
                             st.session_state["auth_user"] = {
                                 "username": verified_user,
                                 "email": db_email,
-                                "tier": resolve_user_tier_from_db(db_email),
+                                "tier": resolved_tier,
                                 "auth_provider": "local",
                             }
                             st.session_state.nav_state = "app"
@@ -1163,7 +1169,10 @@ if not st.session_state.authenticated:
                 assigned_tier = "enterprise" if is_admin_account(new_email) else "free"
                 created_ok, created_msg = create_user(new_user, new_email, new_pass, tier=assigned_tier)
                 if created_ok:
-                    st.success(created_msg)
+                    if selected_tier in ("pro", "enterprise") and assigned_tier != "enterprise":
+                        st.success(f"{created_msg} Account starts on Free; complete payment to activate {selected_tier.upper()}.")
+                    else:
+                        st.success(created_msg)
                 else:
                     st.error(created_msg)
 
@@ -1219,6 +1228,8 @@ with st.sidebar:
         st.session_state.upgrade_prompt_tier = None
         st.session_state.last_advisory_bundle = None
         st.session_state.fp_preview_code = None
+        st.session_state.generated_deck_bytes = None
+        st.session_state.generated_deck_name = None
         st.session_state.nav_state = "splash"
         st.rerun()
 
@@ -1327,7 +1338,7 @@ with tab_audit:
     col3.metric("Share Kept (Profit Margin)", f"{totals.get('profit_margin', 0):.2f}%")
     col4.metric("Data Health Score", f"{health_score}/100")
 
-    render_live_audit_charts(cleaned_df, totals)
+    render_live_audit_charts(cleaned_df, totals, currency="₦")
 
     st.markdown("---")
     opt_c1, opt_c2 = st.columns([1.4, 1.6])
@@ -1472,7 +1483,7 @@ with tab_deck_whatif:
     m_col2.metric("What-If Total Spending", f"₦{sim_res['costs']:,.2f}", f"{cost_adj:+d}%")
     m_col3.metric("What-If Money Kept", f"₦{sim_res['net_profit']:,.2f}", f"{sim_res['profit_margin']:.1f}% margin")
 
-    render_live_what_if_chart(totals, sim_res, rev_adj, cost_adj)
+    render_live_what_if_chart(totals, sim_res, rev_adj, cost_adj, currency="₦")
 
     st.markdown("---")
     st.subheader("Export PowerPoint Presentation (.pptx)")
@@ -1489,7 +1500,10 @@ with tab_deck_whatif:
                         "total_costs": totals.get("total_costs", 0.0),
                         "net_profit": totals.get("net_profit", 0.0),
                         "profit_margin": totals.get("profit_margin", 0.0),
-                        "cost_known": bool(float(totals.get("total_costs", 0.0) or 0.0) > 0),
+                        "cost_known": bool(
+                            totals.get("cost_known", False)
+                            or float(totals.get("total_costs", 0.0) or 0.0) > 0
+                        ),
                     },
                     "metadata": {
                         "data_health_index": int(round(health_score)),
@@ -1512,13 +1526,20 @@ with tab_deck_whatif:
                         "margin": sim_res.get("profit_margin", 0.0),
                     },
                 }
-                deck_bytes = create_executive_deck(facts_payload, currency="₦", filename=bundle_label)
-                st.download_button(
-                    label="📥 Download .pptx Deck",
-                    data=deck_bytes,
-                    file_name=f"FINCH_Executive_Deck_{datetime.now().strftime('%Y%m%d')}.pptx",
-                    mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                st.session_state.generated_deck_bytes = create_executive_deck(
+                    facts_payload, currency="₦", filename=bundle_label
                 )
+                st.session_state.generated_deck_name = (
+                    f"FINCH_Executive_Deck_{datetime.now().strftime('%Y%m%d')}.pptx"
+                )
+
+        if st.session_state.generated_deck_bytes:
+            st.download_button(
+                label="📥 Download .pptx Deck",
+                data=st.session_state.generated_deck_bytes,
+                file_name=st.session_state.generated_deck_name or "FINCH_Executive_Deck.pptx",
+                mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            )
     else:
         render_payment_required_prompt("pro", user_email, is_master_admin)
 

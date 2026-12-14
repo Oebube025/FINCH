@@ -41,6 +41,16 @@ def _to_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _configure_text_frame(tf, margin_lr: float = 0.05, margin_tb: float = 0.04, vertical: MSO_ANCHOR = MSO_ANCHOR.TOP):
+    tf.word_wrap = True
+    tf.margin_left = Inches(margin_lr)
+    tf.margin_right = Inches(margin_lr)
+    tf.margin_top = Inches(margin_tb)
+    tf.margin_bottom = Inches(margin_tb)
+    tf.vertical_anchor = vertical
+    return tf
+
+
 def _normalize_facts(facts: Dict[str, Any], scenarios: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Normalizes incoming audit facts without inventing missing metrics or breaking grounded net_profit."""
     raw_totals = facts.get("totals") if isinstance(facts.get("totals"), dict) else {}
@@ -131,7 +141,6 @@ def _add_clay_card(
     accent_rgb: RGBColor = TEAL_RGB,
 ):
     """Adds a claymorphic rounded card with offset drop shadow and top rim accent."""
-    # Soft drop shadow
     shadow = slide.shapes.add_shape(
         MSO_SHAPE.ROUNDED_RECTANGLE,
         Inches(left + 0.04),
@@ -143,7 +152,6 @@ def _add_clay_card(
     shadow.fill.fore_color.rgb = SHADOW_RGB
     shadow.line.fill.background()
 
-    # Main claymorphic card
     card = slide.shapes.add_shape(
         MSO_SHAPE.ROUNDED_RECTANGLE,
         Inches(left),
@@ -156,7 +164,6 @@ def _add_clay_card(
     card.line.color.rgb = accent_rgb
     card.line.width = Pt(1.5)
 
-    # Top rim highlight bar
     rim = slide.shapes.add_shape(
         MSO_SHAPE.RECTANGLE,
         Inches(left + 0.14),
@@ -173,9 +180,7 @@ def _add_clay_card(
 
 def _add_header(slide, eyebrow: str, title: str, subtitle: str = "", slide_num: Optional[int] = None):
     tb = slide.shapes.add_textbox(Inches(0.75), Inches(0.35), Inches(11.0), Inches(1.15))
-    tf = tb.text_frame
-    tf.word_wrap = True
-    tf.margin_left = tf.margin_top = tf.margin_right = tf.margin_bottom = 0
+    tf = _configure_text_frame(tb.text_frame, margin_lr=0.0, margin_tb=0.0)
 
     p0 = tf.paragraphs[0]
     p0.text = eyebrow.upper()
@@ -197,7 +202,7 @@ def _add_header(slide, eyebrow: str, title: str, subtitle: str = "", slide_num: 
 
     if slide_num is not None:
         nb = slide.shapes.add_textbox(Inches(11.85), Inches(0.4), Inches(0.85), Inches(0.4))
-        ntf = nb.text_frame
+        ntf = _configure_text_frame(nb.text_frame, margin_lr=0.0, margin_tb=0.0)
         np0 = ntf.paragraphs[0]
         np0.alignment = PP_ALIGN.RIGHT
         np0.text = f"{slide_num} / 12"
@@ -219,9 +224,7 @@ def _add_kpi_card(
 ):
     _add_clay_card(slide, left, top, width, height, accent_rgb=accent_rgb)
     tb = slide.shapes.add_textbox(Inches(left + 0.18), Inches(top + 0.14), Inches(width - 0.36), Inches(height - 0.22))
-    tf = tb.text_frame
-    tf.word_wrap = True
-    tf.vertical_anchor = MSO_ANCHOR.TOP
+    tf = _configure_text_frame(tb.text_frame, margin_lr=0.04, margin_tb=0.02, vertical=MSO_ANCHOR.TOP)
 
     p_lbl = tf.paragraphs[0]
     p_lbl.text = plain_label.upper()
@@ -241,11 +244,19 @@ def _add_kpi_card(
     p_note.font.color.rgb = MUTED_RGB
 
 
-def _write_bullets(slide, left: float, top: float, width: float, height: float, heading: str, bullets: List[str], heading_color: RGBColor = GOLD_RGB):
+def _write_bullets(
+    slide,
+    left: float,
+    top: float,
+    width: float,
+    height: float,
+    heading: str,
+    bullets: List[str],
+    heading_color: RGBColor = GOLD_RGB,
+):
     _add_clay_card(slide, left, top, width, height, accent_rgb=heading_color)
     tb = slide.shapes.add_textbox(Inches(left + 0.25), Inches(top + 0.18), Inches(width - 0.5), Inches(height - 0.3))
-    tf = tb.text_frame
-    tf.word_wrap = True
+    tf = _configure_text_frame(tb.text_frame, margin_lr=0.04, margin_tb=0.02, vertical=MSO_ANCHOR.TOP)
 
     p_h = tf.paragraphs[0]
     p_h.text = heading.upper()
@@ -261,9 +272,18 @@ def _write_bullets(slide, left: float, top: float, width: float, height: float, 
         p.space_before = Pt(5)
 
 
-def _add_chart_image(slide, png_bytes: bytes, left: float, top: float, width: float):
+def _add_chart_image(slide, png_bytes: Optional[bytes], left: float, top: float, width: float):
     if png_bytes:
         slide.shapes.add_picture(BytesIO(png_bytes), Inches(left), Inches(top), width=Inches(width))
+    else:
+        _add_clay_card(slide, left, top, width, 4.6, accent_rgb=TEAL_RGB)
+        tb = slide.shapes.add_textbox(Inches(left + 0.3), Inches(top + 1.8), Inches(width - 0.6), Inches(1.0))
+        tf = _configure_text_frame(tb.text_frame, vertical=MSO_ANCHOR.MIDDLE)
+        p = tf.paragraphs[0]
+        p.alignment = PP_ALIGN.CENTER
+        p.text = "Chart data not available in this dataset."
+        p.font.size = Pt(12)
+        p.font.color.rgb = MUTED_RGB
 
 
 def create_executive_deck(
@@ -281,14 +301,18 @@ def create_executive_deck(
     d = _normalize_facts(facts or {}, scenarios=scenarios)
     rev_str = f"{currency}{d['rev']:,.2f}"
     cost_str = f"{currency}{d['costs']:,.2f}" if d["cost_known"] else "Not provided in file"
-    profit_str = f"{currency}{d['net_profit']:,.2f}" if (d["cost_known"] or "net_profit" in (facts.get("totals") or {})) else "Not available"
+    profit_str = (
+        f"{currency}{d['net_profit']:,.2f}"
+        if (d["cost_known"] or "net_profit" in (facts.get("totals") or {}))
+        else "Not available"
+    )
     margin_str = f"{d['margin']:.1f}%"
 
-    # Pre-build static claymorphic chart PNGs once for slides that need charts
-    cat_png = build_clay_category_chart(d["rev_by_cat"], currency=currency)
-    trend_png = build_clay_trend_chart(d["trend_points"], currency=currency)
+    has_categories = bool(d["rev_by_cat"])
+    has_trend = len(d["trend_points"]) >= 2
 
     wi = d["active_wi"]
+    has_what_if = bool(wi) or bool(d["scenarios"])
     if wi:
         sim_rev = _to_float(wi.get("rev"), d["rev"])
         sim_cost = _to_float(wi.get("cost"), d["costs"])
@@ -303,14 +327,20 @@ def create_executive_deck(
         sim_cost = d["costs"]
         sim_profit = d["net_profit"]
 
-    what_if_png = build_clay_what_if_chart(
-        base_rev=d["rev"],
-        base_cost=d["costs"],
-        base_profit=d["net_profit"],
-        sim_rev=sim_rev,
-        sim_cost=sim_cost,
-        sim_profit=sim_profit,
-        currency=currency,
+    cat_png = build_clay_category_chart(d["rev_by_cat"], currency=currency) if has_categories else None
+    trend_png = build_clay_trend_chart(d["trend_points"], currency=currency) if has_trend else None
+    what_if_png = (
+        build_clay_what_if_chart(
+            base_rev=d["rev"],
+            base_cost=d["costs"],
+            base_profit=d["net_profit"],
+            sim_rev=sim_rev,
+            sim_cost=sim_cost,
+            sim_profit=sim_profit,
+            currency=currency,
+        )
+        if has_what_if
+        else None
     )
 
     # --- Slide 1: Cover Slide ---
@@ -318,8 +348,7 @@ def create_executive_deck(
     _set_bg(s1)
     _add_clay_card(s1, 0.9, 1.35, 11.5, 4.7, accent_rgb=GOLD_RGB)
     tb1 = s1.shapes.add_textbox(Inches(1.35), Inches(1.75), Inches(10.6), Inches(3.9))
-    tf1 = tb1.text_frame
-    tf1.word_wrap = True
+    tf1 = _configure_text_frame(tb1.text_frame)
 
     p = tf1.paragraphs[0]
     p.text = "FINCH EXECUTIVE CFO REPORT"
@@ -387,10 +416,13 @@ def create_executive_deck(
     )
     _add_chart_image(s3, cat_png, 0.75, 1.65, 7.6)
 
-    if d["rev_by_cat"]:
+    if has_categories:
         cat_lines = [f"{k}: {currency}{v:,.2f}" for k, v in list(d["rev_by_cat"].items())[:6]]
     else:
-        cat_lines = ["No category column was found in this spreadsheet.", "Add a Category column to compare product or service lines."]
+        cat_lines = [
+            "No category column was found in this spreadsheet.",
+            "Add a Category column to compare product or service lines.",
+        ]
     _write_bullets(s3, 8.55, 1.65, 4.05, 5.15, "Top Categories Recorded", cat_lines, GOLD_RGB)
 
     # --- Slide 4: Trend Over Time + Static Claymorphic Chart ---
@@ -405,7 +437,7 @@ def create_executive_deck(
     )
     _add_chart_image(s4, trend_png, 0.75, 1.65, 7.6)
 
-    if len(d["trend_points"]) >= 2:
+    if has_trend:
         trend_lines = [
             f"Periods tracked: {len(d['trend_points'])} (from {d['trend_points'][0].get('period')} to {d['trend_points'][-1].get('period')}).",
             "Look for months where inflows jump or dip to plan staffing and cash reserves ahead of time.",

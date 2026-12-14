@@ -15,6 +15,8 @@ import bcrypt
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
+_SCHEMA_ENSURED = False
+
 
 def _get_database_url() -> str:
     val = os.getenv("DATABASE_URL")
@@ -111,7 +113,10 @@ class DatabaseManager:
 db_manager = DatabaseManager()
 
 
-def _ensure_oauth_and_reset_columns(cur) -> None:
+def _ensure_oauth_and_reset_columns(cur, force: bool = False) -> None:
+    global _SCHEMA_ENSURED
+    if _SCHEMA_ENSURED and not force:
+        return
     cur.execute("ALTER TABLE tenants ALTER COLUMN password_hash DROP NOT NULL;")
     cur.execute(
         """
@@ -146,6 +151,7 @@ def _ensure_oauth_and_reset_columns(cur) -> None:
         ON password_reset_tokens (tenant_id, used, id DESC);
         """
     )
+    _SCHEMA_ENSURED = True
 
 
 def init_db() -> bool:
@@ -160,7 +166,7 @@ def init_db() -> bool:
                 row = cur.fetchone()
                 if not (row and row.get("ok") == 1):
                     return False
-                _ensure_oauth_and_reset_columns(cur)
+                _ensure_oauth_and_reset_columns(cur, force=True)
                 return True
     except Exception as e:
         print(f"Neon health check failed: {e}")
@@ -233,7 +239,6 @@ def create_user(username: str, email: str, password: str, tier: str = "free") ->
     try:
         with conn:
             with conn.cursor() as cur:
-                _ensure_oauth_and_reset_columns(cur)
                 cur.execute(
                     """
                     SELECT username, email
@@ -329,7 +334,6 @@ def get_or_create_google_user(
     try:
         with conn:
             with conn.cursor() as cur:
-                _ensure_oauth_and_reset_columns(cur)
                 cur.execute(
                     """
                     SELECT id, username, email, google_sub
@@ -392,7 +396,6 @@ def request_password_reset_code(
     try:
         with conn:
             with conn.cursor() as cur:
-                _ensure_oauth_and_reset_columns(cur)
                 cur.execute(
                     """
                     SELECT id, username, email, tier
@@ -435,10 +438,11 @@ def request_password_reset_code(
                 f"Account found ({recipient_email}). A 6-digit verification code was sent and expires in {ttl_minutes} minutes.",
                 None,
             )
+        allow_preview = (os.getenv("ALLOW_RESET_CODE_PREVIEW") or "true").strip().lower() in ("1", "true", "yes")
         return (
             True,
             f"Account found ({recipient_email}). Enter the 6-digit verification code below within {ttl_minutes} minutes.",
-            code,
+            code if allow_preview else None,
         )
     except Exception as e:
         print(f"Request reset code error: {e}")
@@ -474,7 +478,6 @@ def reset_user_password(
     try:
         with conn:
             with conn.cursor() as cur:
-                _ensure_oauth_and_reset_columns(cur)
                 cur.execute(
                     """
                     SELECT id, username, email, tier
@@ -731,42 +734,24 @@ def check_and_increment_daily_usage(email: str, tier: str) -> bool:
 
     clean_email = email.strip().lower()
     today_str = date.today().isoformat()
+    daily_limit = 5
 
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT uses_count
-                    FROM tenant_usage
-                    WHERE LOWER(email) = %s AND usage_date = %s;
+                    INSERT INTO tenant_usage (email, usage_date, uses_count)
+                    VALUES (%s, %s, 1)
+                    ON CONFLICT (email, usage_date)
+                    DO UPDATE SET uses_count = tenant_usage.uses_count + 1
+                    WHERE tenant_usage.uses_count < %s
+                    RETURNING uses_count;
                     """,
-                    (clean_email, today_str),
+                    (clean_email, today_str, daily_limit),
                 )
                 row = cur.fetchone()
-
-                if row:
-                    current_count = row.get("uses_count", 0)
-                    if current_count >= 5:
-                        return False
-                    cur.execute(
-                        """
-                        UPDATE tenant_usage
-                        SET uses_count = %s
-                        WHERE LOWER(email) = %s AND usage_date = %s;
-                        """,
-                        (current_count + 1, clean_email, today_str),
-                    )
-                    return True
-                else:
-                    cur.execute(
-                        """
-                        INSERT INTO tenant_usage (email, usage_date, uses_count)
-                        VALUES (%s, %s, 1);
-                        """,
-                        (clean_email, today_str),
-                    )
-                    return True
+                return bool(row)
     except Exception as e:
         print(f"Usage check error: {e}")
         return True
