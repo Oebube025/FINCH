@@ -1,436 +1,303 @@
 """
-reconciler.py - FINCH Multi-File Ledger Reconciliation & Duplicate/Anomaly Detector
-Provides `reconcile_files` (used by App1.py) along with `reconcile_datasets` and
-`load_uploaded_files` for multi-file CSV/Excel ingestion, duplicate detection,
-and cross-file reconciliation.
+reconciler.py - FINCH Multi-File Ingestion, Header Detection & Duplicate Reconciliation
 """
-import re
+
+from __future__ import annotations
+
+import hashlib
+import io
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
-_SYNONYM_MAP: Dict[str, List[str]] = {
-    "date": ["date", "trans_date", "transaction_date", "txn_date", "posting_date", "period", "month", "created_at"],
-    "reference": ["ref", "reference", "id", "txn_id", "transaction_id", "invoice", "invoice_no", "receipt", "voucher"],
-    "description": ["description", "desc", "narration", "memo", "details", "particulars", "item", "product", "name"],
-    "category": ["category", "cat", "department", "dept", "segment", "type", "group", "channel"],
-    "revenue": ["revenue", "sales", "inflow", "income", "credit", "money_in", "receipts", "turnover"],
-    "cost": ["cost", "costs", "expense", "expenses", "spending", "spend", "debit", "outflow", "money_out"],
-    "profit": ["profit", "net_profit", "net", "margin", "net_income"],
-    "amount": ["amount", "value", "total", "sum", "balance", "price"],
+from analysis import parse_currency_value, tokenize_header
+
+logger = logging.getLogger("finch.reconciler")
+
+_SYNONYM_MAP: Dict[str, str] = {
+    "revenue": "revenue",
+    "sales": "revenue",
+    "income": "revenue",
+    "turnover": "revenue",
+    "cost": "cost",
+    "costs": "cost",
+    "expense": "cost",
+    "expenses": "cost",
+    "cogs": "cost",
+    "cost_of_sales": "cost",
+    "profit": "profit",
+    "net_profit": "profit",
+    "category": "category",
+    "department": "category",
+    "product": "category",
+    "item": "category",
+    "date": "date",
+    "txn_date": "date",
+    "id": "id",
+    "reference": "id",
+    "ref": "id",
+    "invoice_id": "id",
+    "order_id": "id",
 }
 
-_AMOUNT_HINTS = (
-    "revenue",
-    "sales",
-    "inflow",
-    "income",
-    "amount",
-    "cost",
-    "expense",
-    "spend",
-    "outflow",
-    "profit",
-)
-
-_NON_AMOUNT_EXCLUDE = (
-    "id",
-    "code",
-    "ref",
-    "phone",
-    "zip",
-    "postal",
-    "qty",
-    "quantity",
-    "unit_price",
-    "price_per",
-    "weight",
-    "margin",
-    "percent",
-    "pct",
-    "rate",
-    "year",
-    "month",
-    "day",
-    "date",
-    "time",
-)
-
-
-def _clean_header(col: Any) -> str:
-    s = str(col or "").strip().lower()
-    s = re.sub(r"[^a-z0-9]+", "_", s).strip("_")
-    return s or "unnamed_col"
-
-
-def _map_canonical_column(clean_col: str) -> str:
-    for canonical, aliases in _SYNONYM_MAP.items():
-        if clean_col == canonical or clean_col in aliases:
-            return canonical
-    return clean_col
+_AMOUNT_TOKENS = {"amount", "total", "subtotal", "value", "revenue", "sales", "cost", "costs", "expense", "expenses", "profit"}
+_NON_AMOUNT_EXCLUDE = {"zip", "postal", "phone", "mobile", "fax", "ssn", "nin", "bvn", "year", "month", "day"}
 
 
 def _is_likely_amount_col(col_name: str) -> bool:
-    norm = _clean_header(col_name)
-    if any(excl in norm for excl in _NON_AMOUNT_EXCLUDE):
+    tokens = set(tokenize_header(col_name))
+    if tokens & _NON_AMOUNT_EXCLUDE:
         return False
-    return any(hint in norm for hint in _AMOUNT_HINTS)
+    return bool(tokens & _AMOUNT_TOKENS)
 
 
-def _coerce_numeric_series(series: pd.Series) -> pd.Series:
-    if pd.api.types.is_numeric_dtype(series):
-        return pd.to_numeric(series, errors="coerce")
-
-    as_str = series.astype(str).str.strip()
-    neg_mask = as_str.str.match(r"^\(.*\)$")
-    cleaned = as_str.str.replace(r"[₦$€£,\s]", "", regex=True)
-    cleaned = cleaned.str.replace(r"^\((.*)\)$", r"-\1", regex=True)
-    cleaned = cleaned.str.replace("(", "", regex=False).str.replace(")", "", regex=False)
-    num = pd.to_numeric(cleaned, errors="coerce")
-    num = np.where(neg_mask & num.notna() & (num > 0), -num, num)
-    return pd.Series(num, index=series.index, dtype="float64")
-
-
-def _normalize_frame(raw_df: pd.DataFrame, source_label: str) -> pd.DataFrame:
-    df = raw_df.dropna(how="all").reset_index(drop=True).copy()
-    if df.empty:
-        return pd.DataFrame()
-
-    renamed: Dict[Any, str] = {}
-    seen_names: Dict[str, int] = {}
-    for col in df.columns:
-        base = _map_canonical_column(_clean_header(col))
-        if base in seen_names:
-            seen_names[base] += 1
-            final_name = f"{base}_{seen_names[base]}"
-        else:
-            seen_names[base] = 1
-            final_name = base
-        renamed[col] = final_name
-
-    df = df.rename(columns=renamed)
-
-    for col in df.columns:
-        if df[col].dtype == object:
-            df[col] = df[col].astype(str).str.strip()
-            df[col] = df[col].replace({"nan": np.nan, "None": np.nan, "": np.nan})
-
-        if _is_likely_amount_col(col) and not pd.api.types.is_numeric_dtype(df[col]):
-            num_try = _coerce_numeric_series(df[col])
-            if num_try.notna().sum() >= max(1, int(len(df) * 0.4)):
-                df[col] = num_try
-
-        if col == "date" or "date" in col:
-            dt_try = pd.to_datetime(df[col], errors="coerce")
-            if dt_try.notna().sum() >= max(1, int(len(df) * 0.4)):
-                df[col] = dt_try.dt.strftime("%Y-%m-%d")
-
-    df["_source_file"] = source_label
-    df["_source_row"] = np.arange(1, len(df) + 1)
-    return df
-
-
-def load_uploaded_files(uploaded_files: List[Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Loads CSV, XLSX, and XLS files or file-like objects into normalized table dicts."""
-    loaded_tables: List[Dict[str, Any]] = []
-    warnings: List[str] = []
-
-    for item in uploaded_files or []:
-        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], pd.DataFrame):
-            label, raw_df = str(item[0] or "dataset"), item[1]
-            norm_df = _normalize_frame(raw_df, label)
-            if norm_df.empty:
-                warnings.append(f"{label} is empty and was skipped.")
-            else:
-                loaded_tables.append(
-                    {
-                        "label": label,
-                        "file_name": label,
-                        "sheet_name": None,
-                        "file_type": "DataFrame",
-                        "df": norm_df,
-                    }
-                )
+def _detect_header_row(rows: List[List[Any]]) -> int:
+    for idx, row in enumerate(rows[:15]):
+        non_empty = [c for c in row if c is not None and str(c).strip() != ""]
+        if len(non_empty) < 2:
             continue
+        text_like = sum(
+            1 for c in non_empty
+            if isinstance(c, str) and not c.strip().replace(".", "", 1).replace("-", "", 1).isdigit()
+        )
+        if (text_like / len(non_empty)) >= 0.60:
+            return idx
+    return 0
 
-        if isinstance(item, pd.DataFrame):
-            norm_df = _normalize_frame(item, "uploaded_dataframe")
-            if not norm_df.empty:
-                loaded_tables.append(
-                    {
-                        "label": "uploaded_dataframe",
-                        "file_name": "uploaded_dataframe",
-                        "sheet_name": None,
-                        "file_type": "DataFrame",
-                        "df": norm_df,
-                    }
-                )
-            continue
 
-        fname = getattr(item, "name", None) or (str(item) if isinstance(item, str) else "uploaded_file")
-        lower_name = fname.lower()
+def _read_csv_bytes(raw_bytes: bytes, filename: str) -> pd.DataFrame:
+    last_err: Optional[Exception] = None
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
-            if hasattr(item, "seek"):
-                item.seek(0)
-
-            if lower_name.endswith(".csv"):
-                raw_df = pd.read_csv(item)
-                norm_df = _normalize_frame(raw_df, fname)
-                if norm_df.empty:
-                    warnings.append(f"{fname} is empty and was skipped.")
-                else:
-                    loaded_tables.append(
-                        {
-                            "label": fname,
-                            "file_name": fname,
-                            "sheet_name": None,
-                            "file_type": "CSV",
-                            "df": norm_df,
-                        }
-                    )
-            elif lower_name.endswith((".xlsx", ".xls")):
-                xls = pd.ExcelFile(item)
-                for sheet in xls.sheet_names:
-                    raw_df = pd.read_excel(xls, sheet_name=sheet)
-                    label = f"{fname} [{sheet}]" if len(xls.sheet_names) > 1 else fname
-                    norm_df = _normalize_frame(raw_df, label)
-                    if norm_df.empty:
-                        warnings.append(f"{label} had no data rows and was skipped.")
-                    else:
-                        loaded_tables.append(
-                            {
-                                "label": label,
-                                "file_name": fname,
-                                "sheet_name": sheet,
-                                "file_type": "Excel",
-                                "df": norm_df,
-                            }
-                        )
-            else:
-                warnings.append(f"{fname} has an unsupported format and was skipped.")
+            text = raw_bytes.decode(enc)
+            sample_lines = [line.split(",") for line in text.splitlines()[:15] if line.strip()]
+            hdr_idx = _detect_header_row(sample_lines) if sample_lines else 0
+            return pd.read_csv(io.StringIO(text), skiprows=hdr_idx, sep=None, engine="python")
         except Exception as exc:
-            warnings.append(f"Could not read {fname}: {exc}")
-
-    return loaded_tables, warnings
-
-
-def _detect_primary_amount_col(df: pd.DataFrame) -> Optional[str]:
-    for candidate in ("amount", "revenue", "cost", "profit"):
-        if candidate in df.columns and pd.api.types.is_numeric_dtype(df[candidate]):
-            return candidate
-    num_cols = [
-        c
-        for c in df.select_dtypes(include=[np.number]).columns
-        if not c.startswith("_") and _is_likely_amount_col(c)
-    ]
-    return num_cols[0] if num_cols else None
+            last_err = exc
+    raise ValueError(f"Unable to parse CSV '{filename}': {last_err}")
 
 
-def _build_match_keys(df: pd.DataFrame, data_cols: List[str]) -> Tuple[pd.Series, List[str]]:
-    preferred = [
-        c
-        for c in ("date", "reference", "description", "category", "revenue", "cost", "profit", "amount")
-        if c in data_cols
-    ]
-    key_cols = preferred if len(preferred) >= 2 else data_cols
+def _read_excel_bytes(raw_bytes: bytes, filename: str) -> pd.DataFrame:
+    lower = filename.lower()
+    if b"EncryptedPackage" in raw_bytes[:4096]:
+        raise ValueError(f"'{filename}' appears to be password-protected. Please export an unlocked file.")
+    try:
+        engine = "openpyxl" if lower.endswith(".xlsx") else "xlrd"
+        preview = pd.read_excel(io.BytesIO(raw_bytes), header=None, nrows=15, engine=engine)
+        hdr_idx = _detect_header_row(preview.values.tolist())
+        return pd.read_excel(io.BytesIO(raw_bytes), header=hdr_idx, engine=engine)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Unable to read Excel workbook '{filename}' (file may be corrupt or unsupported): {exc}")
 
-    parts: List[pd.Series] = []
-    for col in key_cols:
-        s = df[col]
-        if pd.api.types.is_numeric_dtype(s):
-            parts.append(s.fillna(0.0).round(2).map(lambda v: f"{v:.2f}"))
+
+def load_uploaded_files(
+    uploaded_files: List[Any],
+    max_file_mb: int = 25,
+    max_rows: int = 50000,
+) -> List[Tuple[str, pd.DataFrame]]:
+    loaded: List[Tuple[str, pd.DataFrame]] = []
+    max_bytes = max_file_mb * 1024 * 1024
+
+    for f in uploaded_files or []:
+        name = str(getattr(f, "name", "dataset.csv"))
+        raw_bytes = f.getvalue() if hasattr(f, "getvalue") else f.read()
+        if len(raw_bytes) == 0:
+            raise ValueError(f"File '{name}' is empty.")
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"File '{name}' exceeds the {max_file_mb} MB limit.")
+
+        lower = name.lower()
+        if lower.endswith(".csv"):
+            df = _read_csv_bytes(raw_bytes, name)
+        elif lower.endswith(".xlsx") or lower.endswith(".xls"):
+            df = _read_excel_bytes(raw_bytes, name)
         else:
-            parts.append(
-                s.fillna("")
-                .astype(str)
-                .str.strip()
-                .str.lower()
-                .str.replace(r"\s+", " ", regex=True)
-            )
+            raise ValueError(f"Unsupported file format for '{name}'. Upload .csv, .xlsx, or .xls.")
 
-    if not parts:
-        return pd.Series([""] * len(df), index=df.index), []
+        if len(df) > max_rows:
+            raise ValueError(f"File '{name}' has {len(df)} rows, exceeding the {max_rows}-row limit.")
 
-    composite = parts[0]
-    for p in parts[1:]:
-        composite = composite + "|" + p
-    return composite, key_cols
+        df = df.dropna(how="all").copy()
+        df.columns = [
+            "_".join(tokenize_header(str(c))) or f"col_{i}"
+            for i, c in enumerate(df.columns)
+        ]
+        seen: Dict[str, int] = {}
+        unique_cols: List[str] = []
+        for c in df.columns:
+            cnt = seen.get(c, 0) + 1
+            seen[c] = cnt
+            unique_cols.append(c if cnt == 1 else f"{c}_{cnt}")
+        df.columns = unique_cols
+
+        df["_source_file"] = name
+        df["_source_row"] = np.arange(1, len(df) + 1, dtype=int)
+        loaded.append((name, df))
+
+    return loaded
+
+
+def _row_signature(row: pd.Series, exclude_cols: set) -> str:
+    parts: List[str] = []
+    for col, val in row.items():
+        if col in exclude_cols:
+            continue
+        num = parse_currency_value(val)
+        if num is not None:
+            parts.append(f"{col}={num:.4f}")
+        elif val is None or (isinstance(val, float) and np.isnan(val)):
+            parts.append(f"{col}=<NULL>")
+        else:
+            parts.append(f"{col}={str(val).strip().lower()}")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
 def reconcile_files(
-    uploaded_files: List[Any],
-    deduplicate_for_analysis: bool = True,
+    file_entries: List[Tuple[str, pd.DataFrame]],
+    remove_within_file_dups: bool = False,
+    id_column: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Reconciles one or more uploaded CSV/Excel files or DataFrames.
-    Removes exact duplicate rows when `deduplicate_for_analysis=True`, flags
-    within-file and cross-file matches, and returns summary metrics and tables.
-    """
-    tables, warnings = load_uploaded_files(uploaded_files)
-    if not tables:
+    if not file_entries:
+        empty_df = pd.DataFrame()
         return {
-            "ok": False,
-            "warnings": warnings or ["No readable rows were found in the uploaded files."],
-            "tables": [],
-            "combined_df": pd.DataFrame(),
-            "reconciled_df": pd.DataFrame(),
-            "duplicates_df": pd.DataFrame(),
-            "unmatched_df": pd.DataFrame(),
-            "matched_df": pd.DataFrame(),
+            "reconciled_df": empty_df,
+            "duplicates_df": empty_df,
             "summary": {
-                "files_loaded": 0,
-                "is_multi_file": False,
-                "total_raw_rows": 0,
-                "clean_unique_rows": 0,
+                "total_input_rows": 0,
                 "total_duplicate_rows": 0,
                 "within_file_duplicates": 0,
                 "cross_file_duplicates": 0,
-                "duplicate_amount_impact": 0.0,
-                "matched_cross_file_rows": 0,
-                "unmatched_rows": 0,
-                "unmatched_amount_impact": 0.0,
-                "match_keys_used": [],
-                "primary_amount_col": "N/A",
+                "removed_count": 0,
+                "flagged_only_count": 0,
+                "kept_rows": 0,
+                "removed_monetary_impact": 0.0,
+                "flagged_monetary_impact": 0.0,
             },
-            "source_breakdown": pd.DataFrame(),
+            "source_breakdown": [],
         }
 
-    frames = [t["df"] for t in tables]
-    combined = pd.concat(frames, ignore_index=True, sort=False)
+    frames: List[pd.DataFrame] = []
+    for fname, df in file_entries:
+        part = df.copy()
+        if "_source_file" not in part.columns:
+            part["_source_file"] = fname
+        if "_source_row" not in part.columns:
+            part["_source_row"] = np.arange(1, len(part) + 1, dtype=int)
+        frames.append(part)
 
-    meta_cols = {"_source_file", "_source_row"}
-    data_cols = [c for c in combined.columns if c not in meta_cols]
+    combined = pd.concat(frames, ignore_index=True)
+    meta_cols = {"_source_file", "_source_row", "_dup_status", "_dup_action", "_dup_key"}
 
-    composite_key, key_cols = _build_match_keys(combined, data_cols)
-    combined["_match_key"] = composite_key
+    detected_id = id_column
+    if not detected_id:
+        for c in combined.columns:
+            if c not in meta_cols and ("id" in set(tokenize_header(c)) or "ref" in set(tokenize_header(c))):
+                detected_id = c
+                break
 
-    exact_dup_mask = (
-        combined.duplicated(subset=data_cols, keep="first")
-        if data_cols
-        else pd.Series(False, index=combined.index)
-    )
-    key_dup_mask = (
-        combined.duplicated(subset=["_match_key"], keep="first")
-        if key_cols
-        else exact_dup_mask
-    )
-    any_dup_mask = exact_dup_mask | key_dup_mask
+    amount_cols = [c for c in combined.columns if c not in meta_cols and _is_likely_amount_col(c)]
+    primary_amt_col = amount_cols[0] if amount_cols else None
 
-    first_source_by_key = combined.groupby("_match_key")["_source_file"].transform("first")
-    dup_scope = np.where(
-        ~any_dup_mask,
-        "Unique",
-        np.where(
-            combined["_source_file"] == first_source_by_key,
-            "Within-File Duplicate",
-            "Cross-File Duplicate",
-        ),
-    )
-    combined["_duplicate_status"] = dup_scope
+    seen_signatures: Dict[str, Tuple[str, int]] = {}
+    seen_ids: Dict[str, Tuple[str, int]] = {}
 
-    duplicates_df = combined[any_dup_mask].copy()
-    reconciled_df = (
-        combined[~exact_dup_mask].copy() if deduplicate_for_analysis else combined.copy()
-    )
+    n_rows = len(combined)
+    is_dup = [False] * n_rows
+    dup_scope = ["none"] * n_rows
+    dup_action = ["kept"] * n_rows
 
-    distinct_sources_per_key = combined.groupby("_match_key")["_source_file"].transform("nunique")
-    is_multi_source = len(tables) >= 2
-    if is_multi_source:
-        matched_df = combined[distinct_sources_per_key >= 2].copy()
-        unmatched_df = combined[distinct_sources_per_key == 1].copy()
-    else:
-        matched_df = pd.DataFrame()
-        unmatched_df = pd.DataFrame()
+    for idx in range(n_rows):
+        row = combined.iloc[idx]
+        src_file = str(row["_source_file"])
+        sig = _row_signature(row, meta_cols)
 
-    primary_amt_col = _detect_primary_amount_col(combined)
-    dup_amount = (
-        round(float(duplicates_df[primary_amt_col].fillna(0.0).sum()), 2)
-        if (primary_amt_col and not duplicates_df.empty)
-        else 0.0
-    )
-    unmatched_amount = (
-        round(float(unmatched_df[primary_amt_col].fillna(0.0).sum()), 2)
-        if (primary_amt_col and not unmatched_df.empty)
-        else 0.0
-    )
+        id_val = ""
+        if detected_id and detected_id in combined.columns and pd.notna(row[detected_id]):
+            id_val = str(row[detected_id]).strip().lower()
 
-    breakdown_rows: List[Dict[str, Any]] = []
-    for t in tables:
-        lbl = t["label"]
-        sub = combined[combined["_source_file"] == lbl]
-        sub_dups = int((sub["_duplicate_status"] != "Unique").sum())
-        sub_rev = float(sub["revenue"].fillna(0.0).sum()) if "revenue" in sub.columns else 0.0
-        sub_cost = float(sub["cost"].fillna(0.0).sum()) if "cost" in sub.columns else 0.0
-        sub_amt = float(sub[primary_amt_col].fillna(0.0).sum()) if primary_amt_col else 0.0
-        breakdown_rows.append(
-            {
-                "Source File / Sheet": lbl,
-                "Format": t["file_type"],
-                "Total Rows": int(len(sub)),
-                "Duplicate Rows": sub_dups,
-                "Clean Unique Rows": int(len(sub) - sub_dups),
-                "Primary Amount Sum": round(sub_amt, 2),
-                "Revenue Sum": round(sub_rev, 2),
-                "Cost Sum": round(sub_cost, 2),
-            }
-        )
-    source_breakdown = pd.DataFrame(breakdown_rows)
+        matched_prior_file: Optional[str] = None
+        has_shared_id = False
 
-    within_dups = int((combined["_duplicate_status"] == "Within-File Duplicate").sum())
-    cross_dups = int((combined["_duplicate_status"] == "Cross-File Duplicate").sum())
+        if id_val and id_val not in {"", "nan", "none", "null"}:
+            if id_val in seen_ids:
+                matched_prior_file = seen_ids[id_val][0]
+                has_shared_id = True
+            else:
+                seen_ids[id_val] = (src_file, idx)
 
-    summary = {
-        "files_loaded": len(tables),
-        "is_multi_file": is_multi_source,
-        "total_raw_rows": int(len(combined)),
-        "clean_unique_rows": int((combined["_duplicate_status"] == "Unique").sum()),
-        "total_duplicate_rows": int(exact_dup_mask.sum()),
-        "flagged_key_matches": int(any_dup_mask.sum()),
-        "within_file_duplicates": within_dups,
-        "cross_file_duplicates": cross_dups,
-        "duplicate_amount_impact": dup_amount,
-        "matched_cross_file_rows": int(len(matched_df)),
-        "unmatched_rows": int(len(unmatched_df)),
-        "unmatched_amount_impact": unmatched_amount,
-        "match_keys_used": key_cols,
-        "primary_amount_col": primary_amt_col or "N/A",
-    }
+        if matched_prior_file is None and sig in seen_signatures:
+            matched_prior_file = seen_signatures[sig][0]
+        elif sig not in seen_signatures:
+            seen_signatures[sig] = (src_file, idx)
 
-    clean_for_analysis = reconciled_df.drop(
-        columns=[c for c in ("_match_key", "_duplicate_status", "_source_row") if c in reconciled_df.columns]
-    )
+        if matched_prior_file is not None:
+            is_dup[idx] = True
+            scope = "cross_file" if matched_prior_file != src_file else "within_file"
+            dup_scope[idx] = scope
+            if scope == "cross_file" or has_shared_id or remove_within_file_dups:
+                dup_action[idx] = "removed"
+            else:
+                dup_action[idx] = "flagged"
+
+    combined["_is_duplicate"] = is_dup
+    combined["_dup_scope"] = dup_scope
+    combined["_dup_action"] = dup_action
+
+    dup_mask = combined["_is_duplicate"]
+    within_mask = dup_mask & (combined["_dup_scope"] == "within_file")
+    cross_mask = dup_mask & (combined["_dup_scope"] == "cross_file")
+    removed_mask = dup_mask & (combined["_dup_action"] == "removed")
+    flagged_mask = dup_mask & (combined["_dup_action"] == "flagged")
+
+    def _sum_col(mask: pd.Series) -> float:
+        if not primary_amt_col or not mask.any():
+            return 0.0
+        vals = combined.loc[mask, primary_amt_col].map(parse_currency_value).dropna()
+        return round(float(vals.sum()), 2)
+
+    duplicates_df = combined.loc[dup_mask].copy()
+    reconciled_df = combined.loc[~removed_mask].drop(columns=["_is_duplicate"]).copy().reset_index(drop=True)
+
+    within_cnt = int(within_mask.sum())
+    cross_cnt = int(cross_mask.sum())
+    total_dup_cnt = int(dup_mask.sum())
+    removed_cnt = int(removed_mask.sum())
+    flagged_cnt = int(flagged_mask.sum())
+
+    source_breakdown: List[Dict[str, Any]] = []
+    for fname, grp in combined.groupby("_source_file", sort=False):
+        g_dup = grp["_is_duplicate"]
+        g_rem = g_dup & (grp["_dup_action"] == "removed")
+        g_flg = g_dup & (grp["_dup_action"] == "flagged")
+        source_breakdown.append({
+            "file_name": str(fname),
+            "input_rows": int(len(grp)),
+            "duplicate_rows": int(g_dup.sum()),
+            "removed_rows": int(g_rem.sum()),
+            "flagged_rows": int(g_flg.sum()),
+            "retained_rows": int((~g_rem).sum()),
+        })
 
     return {
-        "ok": True,
-        "warnings": warnings,
-        "tables": tables,
-        "combined_df": combined,
-        "reconciled_df": clean_for_analysis,
+        "reconciled_df": reconciled_df,
         "duplicates_df": duplicates_df,
-        "unmatched_df": unmatched_df,
-        "matched_df": matched_df,
-        "summary": summary,
+        "summary": {
+            "total_input_rows": int(n_rows),
+            "total_duplicate_rows": total_dup_cnt,
+            "within_file_duplicates": within_cnt,
+            "cross_file_duplicates": cross_cnt,
+            "removed_count": removed_cnt,
+            "flagged_only_count": flagged_cnt,
+            "kept_rows": int(len(reconciled_df)),
+            "removed_monetary_impact": _sum_col(removed_mask),
+            "flagged_monetary_impact": _sum_col(flagged_mask),
+            "id_column_used": detected_id,
+            "remove_within_file_dups": bool(remove_within_file_dups),
+        },
         "source_breakdown": source_breakdown,
     }
-
-
-def reconcile_datasets(
-    datasets: List[Tuple[str, pd.DataFrame]],
-    auto_deduplicate: bool = True,
-) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """DataFrame-tuple wrapper around `reconcile_files` returning `(reconciled_df, summary)`."""
-    result = reconcile_files(datasets, deduplicate_for_analysis=auto_deduplicate)
-    summary = dict(result.get("summary") or {})
-    summary.setdefault("total_rows_before", summary.get("total_raw_rows", 0))
-    summary.setdefault("total_rows_after", len(result.get("reconciled_df", pd.DataFrame())))
-    summary.setdefault("exact_duplicates_removed", summary.get("total_duplicate_rows", 0))
-    summary.setdefault("soft_duplicate_warnings", 0)
-    summary.setdefault("duplicate_rows", summary.get("total_duplicate_rows", 0))
-    summary.setdefault("dup_amount", summary.get("duplicate_amount_impact", 0.0))
-    summary.setdefault("anomalies", [])
-    summary.setdefault(
-        "columns_reconciled",
-        [c for c in result.get("reconciled_df", pd.DataFrame()).columns if c != "_source_file"],
-    )
-    return result.get("reconciled_df", pd.DataFrame()), summary

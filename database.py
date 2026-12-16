@@ -1,813 +1,596 @@
 """
-database.py - FINCH Neon PostgreSQL Data Access, Google OAuth Sync & Password Reset Layer
+database.py - FINCH PostgreSQL Connection Pool, Auth, Verification, Quota & Persistence
 """
+
+from __future__ import annotations
+
+import base64
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
+import logging
 import os
+from pathlib import Path
 import re
 import secrets
-import smtplib
-from datetime import date, datetime, timedelta, timezone
-from email.message import EmailMessage
-from typing import Optional, Tuple
+import threading
+import time
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import bcrypt
 import psycopg2
+from psycopg2 import IntegrityError
 from psycopg2.extras import RealDictCursor
+from psycopg2.pool import ThreadedConnectionPool
 
-_SCHEMA_ENSURED = False
+logger = logging.getLogger("finch.database")
+
+_POOL_LOCK = threading.Lock()
+_POOL: Optional[ThreadedConnectionPool] = None
+_MIGRATED = False
+
+_LOGIN_FAILURES: Dict[str, List[float]] = {}
+_RESET_REQUESTS: Dict[str, List[float]] = {}
+_RESET_FAILED_ATTEMPTS: Dict[str, int] = {}
+
+USERNAME_PATTERN = re.compile(r"^[a-z0-9_]{3,24}$")
 
 
-def _get_database_url() -> str:
-    val = os.getenv("DATABASE_URL")
-    if val and str(val).strip():
-        return str(val).strip()
+def get_config_value(key: str, default: Optional[str] = None) -> Optional[str]:
+    """Reads configuration from environment variables first, then Streamlit secrets."""
+    env_val = os.getenv(key)
+    if env_val is not None and str(env_val).strip() != "":
+        return str(env_val).strip()
     try:
         import streamlit as st
-        if "DATABASE_URL" in st.secrets and str(st.secrets["DATABASE_URL"]).strip():
-            return str(st.secrets["DATABASE_URL"]).strip()
+        if hasattr(st, "secrets") and key in st.secrets:
+            sec_val = st.secrets[key]
+            if sec_val is not None and str(sec_val).strip() != "":
+                return str(sec_val).strip()
     except Exception:
         pass
-    return ""
+    return default
 
 
-def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+def is_production_env() -> bool:
+    return (get_config_value("ENV", "") or "").lower() == "production"
 
 
-def _hash_password(plain_password: str) -> str:
-    pw_bytes = plain_password.encode("utf-8")[:72]
-    hashed = bcrypt.hashpw(pw_bytes, bcrypt.gensalt(rounds=12))
+def _get_reset_pepper() -> str:
+    pepper = get_config_value("RESET_TOKEN_PEPPER")
+    if not pepper:
+        raise RuntimeError("RESET_TOKEN_PEPPER must be configured in environment or secrets.")
+    return pepper
+
+
+def get_configured_admin_email() -> Optional[str]:
+    admin = get_config_value("ADMIN_EMAIL") or get_config_value("FINCH_ADMIN_EMAIL")
+    return admin.lower() if admin else None
+
+
+def is_verified_admin(
+    email: Optional[str],
+    email_verified: bool = False,
+    auth_provider: str = "local",
+) -> bool:
+    admin_email = get_configured_admin_email()
+    if not admin_email or not email:
+        return False
+    if email.strip().lower() != admin_email:
+        return False
+    return bool(email_verified or auth_provider == "google")
+
+
+def _build_dsn() -> str:
+    dsn = get_config_value("DATABASE_URL") or get_config_value("NEON_DATABASE_URL")
+    if not dsn:
+        raise RuntimeError("DATABASE_URL is not configured.")
+    if "sslmode=" not in dsn:
+        sep = "&" if "?" in dsn else "?"
+        dsn = f"{dsn}{sep}sslmode=require"
+    return dsn
+
+
+def get_pool() -> ThreadedConnectionPool:
+    global _POOL
+    if _POOL is not None:
+        return _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            dsn = _build_dsn()
+            _POOL = ThreadedConnectionPool(
+                minconn=1,
+                maxconn=10,
+                dsn=dsn,
+                connect_timeout=10,
+            )
+    return _POOL
+
+
+@contextmanager
+def db_connection() -> Iterator[Any]:
+    pool = get_pool()
+    conn = pool.getconn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        pool.putconn(conn)
+
+
+def run_migrations(force: bool = False) -> None:
+    global _MIGRATED
+    if _MIGRATED and not force:
+        return
+    schema_path = Path(__file__).with_name("schema.sql")
+    sql_text = schema_path.read_text(encoding="utf-8") if schema_path.exists() else ""
+    with _POOL_LOCK:
+        if _MIGRATED and not force:
+            return
+        with db_connection() as conn:
+            with conn.cursor() as cur:
+                if sql_text.strip():
+                    cur.execute(sql_text)
+        _MIGRATED = True
+
+
+def init_db() -> None:
+    run_migrations(force=False)
+
+
+def _prehash_password(password: str) -> bytes:
+    digest = hashlib.sha256(password.encode("utf-8")).digest()
+    return base64.b64encode(digest)
+
+
+def hash_password(password: str) -> str:
+    if len(password or "") < 10:
+        raise ValueError("Password must be at least 10 characters long.")
+    hashed = bcrypt.hashpw(_prehash_password(password), bcrypt.gensalt())
     return hashed.decode("utf-8")
 
 
-def _verify_password(plain_password: str, stored_value: Optional[str]) -> bool:
-    if not plain_password or not stored_value:
+def _verify_password_and_migrate(email: str, password: str, stored_hash: str) -> bool:
+    if not stored_hash or not password:
         return False
-    pw_bytes = plain_password.encode("utf-8")[:72]
-    try:
-        if stored_value.startswith(("$2a$", "$2b$", "$2y$")):
-            return bcrypt.checkpw(pw_bytes, stored_value.encode("utf-8"))
-        return hmac.compare_digest(plain_password, stored_value)
-    except Exception:
-        return False
-
-
-def _hash_reset_code(code: str) -> str:
-    pepper = (os.getenv("RESET_TOKEN_PEPPER") or "finch-reset-code-pepper").strip()
-    return hashlib.sha256(f"{pepper}:{code.strip()}".encode("utf-8")).hexdigest()
-
-
-def _send_reset_email(recipient_email: str, code: str, ttl_minutes: int) -> bool:
-    """
-    Sends the 6-digit verification code via SMTP if SMTP_HOST and SMTP_FROM are configured.
-    Returns True if sent, False if SMTP is unconfigured or delivery fails.
-    """
-    smtp_host = (os.getenv("SMTP_HOST") or "").strip()
-    smtp_from = (os.getenv("SMTP_FROM") or "").strip()
-    if not smtp_host or not smtp_from:
-        return False
-
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = (os.getenv("SMTP_USER") or "").strip()
-    smtp_pass = (os.getenv("SMTP_PASSWORD") or "").strip()
-
-    msg = EmailMessage()
-    msg["Subject"] = "FINCH Password Reset Verification Code"
-    msg["From"] = smtp_from
-    msg["To"] = recipient_email
-    msg.set_content(
-        f"Hello,\n\n"
-        f"Your FINCH password reset verification code is: {code}\n\n"
-        f"This code expires in {ttl_minutes} minutes and can be used once.\n"
-        f"If you did not request a password reset, you can ignore this message.\n"
-    )
-
-    try:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
-            server.starttls()
-            if smtp_user and smtp_pass:
-                server.login(smtp_user, smtp_pass)
-            server.send_message(msg)
-        return True
-    except Exception as e:
-        print(f"SMTP reset email error: {e}")
-        return False
-
-
-class DatabaseManager:
-    def __init__(self):
-        self._conn = None
-
-    def get_connection(self):
-        url = _get_database_url()
-        if not url:
-            return None
+    if stored_hash.startswith("$2"):
         try:
-            return psycopg2.connect(url, cursor_factory=RealDictCursor)
-        except Exception as e:
-            print(f"Neon PostgreSQL connection error: {e}")
-            return None
-
-
-db_manager = DatabaseManager()
-
-
-def _ensure_oauth_and_reset_columns(cur, force: bool = False) -> None:
-    global _SCHEMA_ENSURED
-    if _SCHEMA_ENSURED and not force:
-        return
-    cur.execute("ALTER TABLE tenants ALTER COLUMN password_hash DROP NOT NULL;")
-    cur.execute(
-        """
-        ALTER TABLE tenants
-            ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'local',
-            ADD COLUMN IF NOT EXISTS google_sub TEXT;
-        """
-    )
-    cur.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_tenants_google_sub
-        ON tenants (google_sub);
-        """
-    )
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS password_reset_tokens (
-            id SERIAL PRIMARY KEY,
-            tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-            email TEXT NOT NULL,
-            token_hash TEXT NOT NULL,
-            expires_at TIMESTAMPTZ NOT NULL,
-            used BOOLEAN NOT NULL DEFAULT FALSE,
-            failed_attempts INTEGER NOT NULL DEFAULT 0,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    cur.execute(
-        """
-        CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_tenant
-        ON password_reset_tokens (tenant_id, used, id DESC);
-        """
-    )
-    _SCHEMA_ENSURED = True
-
-
-def init_db() -> bool:
-    """Checks that DATABASE_URL is configured, Neon responds, and OAuth/reset columns/tables exist."""
-    conn = db_manager.get_connection()
-    if not conn:
-        return False
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT 1 AS ok;")
-                row = cur.fetchone()
-                if not (row and row.get("ok") == 1):
-                    return False
-                _ensure_oauth_and_reset_columns(cur, force=True)
-                return True
-    except Exception as e:
-        print(f"Neon health check failed: {e}")
-        return False
-    finally:
-        conn.close()
-
-
-def _make_unique_username(cur, base_name: str) -> str:
-    slug = re.sub(r"[^a-z0-9_]+", "_", (base_name or "finch_user").strip().lower()).strip("_")
-    if not slug:
-        slug = "finch_user"
-    candidate = slug[:24]
-    suffix = 1
-    while True:
-        cur.execute("SELECT 1 FROM tenants WHERE LOWER(username) = %s LIMIT 1;", (candidate,))
-        if not cur.fetchone():
-            return candidate
-        suffix_str = f"_{suffix}"
-        candidate = f"{slug[: max(1, 24 - len(suffix_str))]}{suffix_str}"
-        suffix += 1
-
-
-def find_tenant_account(identifier: str) -> Optional[dict]:
-    """Looks up an existing account in `tenants` strictly by username or email (never by tier)."""
-    lookup = (identifier or "").strip().lower()
-    if not lookup:
-        return None
-    conn = db_manager.get_connection()
-    if not conn:
-        return None
-    try:
-        with conn:
+            return bcrypt.checkpw(_prehash_password(password), stored_hash.encode("utf-8"))
+        except Exception:
+            return False
+    if hmac.compare_digest(password, stored_hash):
+        new_hash = hash_password(password)
+        with db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    SELECT id, username, email, tier, auth_provider
-                    FROM tenants
-                    WHERE LOWER(username) = %s OR LOWER(email) = %s
-                    LIMIT 1;
-                    """,
-                    (lookup, lookup),
+                    "UPDATE tenants SET password_hash = %s WHERE LOWER(email) = LOWER(%s)",
+                    (new_hash, email),
                 )
-                row = cur.fetchone()
-                return dict(row) if row else None
-    except Exception as e:
-        print(f"Find tenant error: {e}")
-        return None
-    finally:
-        conn.close()
+        return True
+    return False
 
 
-def create_user(username: str, email: str, password: str, tier: str = "free") -> Tuple[bool, str]:
-    clean_user = (username or "").strip().lower()
-    clean_email = (email or "").strip().lower()
-    clean_tier = (tier or "free").strip().lower()
-    if clean_tier not in ("free", "pro", "enterprise"):
-        clean_tier = "free"
-
-    if not clean_user or not clean_email or not password:
-        return False, "Username, business email, and password are all required."
-    if "@" not in clean_email:
-        return False, "Please enter a valid email address."
-    if len(password) < 6:
-        return False, "Password must be at least 6 characters long."
-
-    conn = db_manager.get_connection()
-    if not conn:
-        return False, "Database connection is unavailable."
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT username, email
-                    FROM tenants
-                    WHERE LOWER(username) = %s OR LOWER(email) = %s
-                    LIMIT 1;
-                    """,
-                    (clean_user, clean_email),
-                )
-                existing = cur.fetchone()
-                if existing:
-                    if (existing.get("email") or "").lower() == clean_email:
-                        return False, "An account with that email address already exists."
-                    return False, "That username is already taken."
-
-                hashed_pw = _hash_password(password)
-                cur.execute(
-                    """
-                    INSERT INTO tenants (username, email, password_hash, tier, auth_provider)
-                    VALUES (%s, %s, %s, %s, 'local');
-                    """,
-                    (clean_user, clean_email, hashed_pw, clean_tier),
-                )
-        return True, "Account created! You can now sign in."
-    except Exception as e:
-        print(f"Create user error: {e}")
-        return False, f"Registration failed: {e}"
-    finally:
-        conn.close()
+def _is_locked_out(buckets: Dict[str, List[float]], key: str, max_attempts: int = 5, window_sec: float = 900.0) -> bool:
+    now = time.time()
+    recent = [t for t in buckets.get(key, []) if now - t <= window_sec]
+    buckets[key] = recent
+    return len(recent) >= max_attempts
 
 
-def verify_user(username_or_email: str, password: str) -> Optional[str]:
-    """Authenticates strictly by username/email + password without requiring a tier selection."""
-    conn = db_manager.get_connection()
-    if not conn:
-        return None
-    try:
-        lookup = (username_or_email or "").strip().lower()
-        if not lookup or not password:
-            return None
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, username, password_hash
-                    FROM tenants
-                    WHERE LOWER(username) = %s OR LOWER(email) = %s
-                    LIMIT 1;
-                    """,
-                    (lookup, lookup),
-                )
-                row = cur.fetchone()
-                if not row:
-                    return None
-                stored_hash = row.get("password_hash") or ""
-                if not _verify_password(password, stored_hash):
-                    return None
-
-                if not stored_hash.startswith(("$2a$", "$2b$", "$2y$")):
-                    cur.execute(
-                        "UPDATE tenants SET password_hash = %s WHERE id = %s;",
-                        (_hash_password(password), row["id"]),
-                    )
-                return row.get("username")
-    except Exception as e:
-        print(f"Verify user error: {e}")
-        return None
-    finally:
-        conn.close()
+def _record_failure(buckets: Dict[str, List[float]], key: str, window_sec: float = 900.0) -> None:
+    now = time.time()
+    recent = [t for t in buckets.get(key, []) if now - t <= window_sec]
+    recent.append(now)
+    buckets[key] = recent
 
 
-def get_or_create_google_user(
+def validate_username(username: str) -> Tuple[bool, str]:
+    u = (username or "").strip().lower()
+    if "@" in u or not USERNAME_PATTERN.match(u):
+        return False, "Username must be 3-24 characters (lowercase letters, numbers, underscore; no '@')."
+    return True, u
+
+
+def create_user(
     email: str,
-    full_name: str = "",
-    google_sub: str = "",
-    admin_email: str = "",
-) -> Tuple[bool, str, str]:
-    """
-    Finds an existing tenant by email or creates a new Google-backed tenant in Neon.
-    Returns: (ok, username, canonical_email)
-    """
+    username: str,
+    password: str,
+) -> Tuple[bool, str, Optional[str]]:
     clean_email = (email or "").strip().lower()
     if not clean_email or "@" not in clean_email:
-        return False, "", ""
+        return False, "Please enter a valid email address.", None
 
-    conn = db_manager.get_connection()
-    if not conn:
-        return False, "", ""
+    ok_u, norm_u = validate_username(username)
+    if not ok_u:
+        return False, norm_u, None
 
-    is_admin = bool(admin_email) and clean_email == admin_email.strip().lower()
-    default_tier = "enterprise" if is_admin else "free"
+    if len(password or "") < 10:
+        return False, "Password must be at least 10 characters long.", None
+
+    pw_hash = hash_password(password)
+    verify_code = f"{secrets.randbelow(900000) + 100000:06d}"
+    pepper = _get_reset_pepper()
+    code_hash = hmac.new(pepper.encode("utf-8"), f"verify:{clean_email}:{verify_code}".encode("utf-8"), hashlib.sha256).hexdigest()
+    expires_at = datetime.fromtimestamp(time.time() + 1800, tz=timezone.utc)
 
     try:
-        with conn:
+        with db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, username, email, google_sub
-                    FROM tenants
-                    WHERE LOWER(email) = %s
-                    LIMIT 1;
+                    INSERT INTO tenants (email, username, password_hash, tier, email_verified, auth_provider)
+                    VALUES (%s, %s, %s, 'free', FALSE, 'local')
                     """,
-                    (clean_email,),
-                )
-                existing = cur.fetchone()
-                if existing:
-                    if google_sub and not existing.get("google_sub"):
-                        cur.execute(
-                            "UPDATE tenants SET google_sub = %s WHERE id = %s;",
-                            (google_sub, existing["id"]),
-                        )
-                    return True, str(existing["username"]), str(existing["email"]).strip().lower()
-
-                preferred_base = (
-                    (full_name or "").strip().split()[0]
-                    if (full_name or "").strip()
-                    else clean_email.split("@")[0]
-                )
-                username = _make_unique_username(cur, preferred_base)
-                cur.execute(
-                    """
-                    INSERT INTO tenants (username, email, password_hash, tier, auth_provider, google_sub)
-                    VALUES (%s, %s, NULL, %s, 'google', %s);
-                    """,
-                    (username, clean_email, default_tier, google_sub or None),
-                )
-        return True, username, clean_email
-    except Exception as e:
-        print(f"Google tenant sync error: {e}")
-        return False, "", ""
-    finally:
-        conn.close()
-
-
-def request_password_reset_code(
-    username_or_email: str,
-    ttl_minutes: int = 15,
-) -> Tuple[bool, str, Optional[str]]:
-    """
-    Step 1 of Forgot Password:
-      - Checks if an account exists for `username_or_email` (ignores tier).
-      - Reports clearly if no FINCH account exists for that identifier.
-      - Creates a 6-digit single-use verification code hashed with SHA-256 + pepper
-        and stored with expiry in `password_reset_tokens`.
-    Returns: (ok, message, fallback_code_if_smtp_not_configured)
-    """
-    clean_lookup = (username_or_email or "").strip()
-    if not clean_lookup:
-        return False, "Please enter your registered username or business email.", None
-
-    conn = db_manager.get_connection()
-    if not conn:
-        return False, "Database connection unavailable. Please check DATABASE_URL.", None
-
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, username, email, tier
-                    FROM tenants
-                    WHERE LOWER(username) = %s OR LOWER(email) = %s
-                    LIMIT 1;
-                    """,
-                    (clean_lookup.lower(), clean_lookup.lower()),
-                )
-                tenant = cur.fetchone()
-                if not tenant:
-                    return (
-                        False,
-                        f"No FINCH account exists for '{clean_lookup}'. Check for typos or create an account.",
-                        None,
-                    )
-
-                tenant_id = tenant["id"]
-                recipient_email = (tenant.get("email") or "").strip()
-                code = f"{secrets.randbelow(900000) + 100000}"
-                token_hash = _hash_reset_code(code)
-                expires_at = _utcnow() + timedelta(minutes=max(1, int(ttl_minutes)))
-
-                cur.execute(
-                    "UPDATE password_reset_tokens SET used = TRUE WHERE tenant_id = %s AND used = FALSE;",
-                    (tenant_id,),
+                    (clean_email, norm_u, pw_hash),
                 )
                 cur.execute(
                     """
-                    INSERT INTO password_reset_tokens (tenant_id, email, token_hash, expires_at, used, failed_attempts)
-                    VALUES (%s, %s, %s, %s, FALSE, 0);
+                    INSERT INTO password_reset_tokens (email, code_hash, expires_at, used, attempts)
+                    VALUES (%s, %s, %s, FALSE, 0)
                     """,
-                    (tenant_id, recipient_email, token_hash, expires_at),
+                    (clean_email, code_hash, expires_at),
                 )
+        dev_code = verify_code if not is_production_env() else None
+        return True, "Account created. Enter the 6-digit verification code to verify your email.", dev_code
+    except IntegrityError:
+        return False, "An account with that email or username already exists.", None
 
-        sent = _send_reset_email(recipient_email, code, ttl_minutes)
-        if sent:
-            return (
-                True,
-                f"Account found ({recipient_email}). A 6-digit verification code was sent and expires in {ttl_minutes} minutes.",
-                None,
+
+def verify_signup_email_code(email: str, code: str) -> Tuple[bool, str]:
+    clean_email = (email or "").strip().lower()
+    clean_code = (code or "").strip()
+    if _is_locked_out(_LOGIN_FAILURES, f"verify:{clean_email}"):
+        return False, "Too many attempts. Please wait 15 minutes and try again."
+
+    pepper = _get_reset_pepper()
+    expected_hash = hmac.new(pepper.encode("utf-8"), f"verify:{clean_email}:{clean_code}".encode("utf-8"), hashlib.sha256).hexdigest()
+    now_dt = datetime.now(timezone.utc)
+
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, code_hash, expires_at, used
+                FROM password_reset_tokens
+                WHERE LOWER(email) = LOWER(%s) AND used = FALSE
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (clean_email,),
             )
-        allow_preview = (os.getenv("ALLOW_RESET_CODE_PREVIEW") or "true").strip().lower() in ("1", "true", "yes")
-        return (
-            True,
-            f"Account found ({recipient_email}). Enter the 6-digit verification code below within {ttl_minutes} minutes.",
-            code if allow_preview else None,
-        )
-    except Exception as e:
-        print(f"Request reset code error: {e}")
-        return False, "Could not generate a verification code due to a database error.", None
-    finally:
-        conn.close()
+            tok = cur.fetchone()
+            if not tok or tok["expires_at"] < now_dt or not hmac.compare_digest(str(tok["code_hash"]), expected_hash):
+                _record_failure(_LOGIN_FAILURES, f"verify:{clean_email}")
+                return False, "Invalid or expired verification code."
+
+            cur.execute("UPDATE password_reset_tokens SET used = TRUE WHERE id = %s", (tok["id"],))
+            cur.execute("UPDATE tenants SET email_verified = TRUE WHERE LOWER(email) = LOWER(%s)", (clean_email,))
+    return True, "Email verified successfully."
 
 
-def reset_user_password(
-    username_or_email: str,
-    verification_code: str,
-    new_password: str,
-    max_attempts: int = 5,
-) -> Tuple[bool, str]:
-    """
-    Step 2 of Forgot Password:
-      - Verifies account existence by username or email (no tier check).
-      - Validates the 6-digit verification code (expiry, single-use, attempt limit).
-      - Updates `tenants.password_hash` with a fresh bcrypt hash without changing `tier`.
-    """
-    clean_lookup = (username_or_email or "").strip()
-    clean_code = (verification_code or "").strip()
+def verify_user(identifier: str, password: str, session_key: str = "default") -> Tuple[bool, Optional[Dict[str, Any]]]:
+    ident = (identifier or "").strip().lower()
+    acct_key = f"login:{ident}"
+    sess_key = f"login_sess:{session_key}"
+    if _is_locked_out(_LOGIN_FAILURES, acct_key) or _is_locked_out(_LOGIN_FAILURES, sess_key):
+        return False, None
 
-    if not clean_lookup or not clean_code or not new_password:
-        return False, "Please provide your username/email, the 6-digit verification code, and a new password."
-    if len(new_password) < 6:
-        return False, "Your new password must be at least 6 characters long."
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if "@" in ident:
+                cur.execute("SELECT * FROM tenants WHERE LOWER(email) = %s LIMIT 1", (ident,))
+            else:
+                cur.execute("SELECT * FROM tenants WHERE LOWER(username) = %s LIMIT 1", (ident,))
+            row = cur.fetchone()
 
-    conn = db_manager.get_connection()
-    if not conn:
-        return False, "Database connection unavailable. Please check DATABASE_URL."
+    if not row or not _verify_password_and_migrate(row["email"], password or "", row.get("password_hash") or ""):
+        _record_failure(_LOGIN_FAILURES, acct_key)
+        _record_failure(_LOGIN_FAILURES, sess_key)
+        return False, None
 
-    try:
-        with conn:
-            with conn.cursor() as cur:
+    _LOGIN_FAILURES.pop(acct_key, None)
+    return True, dict(row)
+
+
+def get_or_create_google_user(email: str, google_sub: str, name: str = "") -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    clean_email = (email or "").strip().lower()
+    sub = (google_sub or "").strip()
+    if not clean_email or not sub:
+        return False, "Missing Google account identity.", None
+
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM tenants WHERE google_sub = %s LIMIT 1", (sub,))
+            by_sub = cur.fetchone()
+            if by_sub:
+                cur.execute(
+                    "UPDATE tenants SET email_verified = TRUE, auth_provider = 'google' WHERE id = %s RETURNING *",
+                    (by_sub["id"],),
+                )
+                return True, "Signed in with Google.", dict(cur.fetchone())
+
+            cur.execute("SELECT * FROM tenants WHERE LOWER(email) = %s LIMIT 1", (clean_email,))
+            by_email = cur.fetchone()
+            if by_email:
+                existing_sub = (by_email.get("google_sub") or "").strip()
+                if existing_sub and existing_sub != sub:
+                    return False, "Google account mismatch for this email address.", None
+                cur.execute(
+                    "UPDATE tenants SET google_sub = %s, email_verified = TRUE, auth_provider = 'google' WHERE id = %s RETURNING *",
+                    (sub, by_email["id"]),
+                )
+                return True, "Linked Google sign-in.", dict(cur.fetchone())
+
+            base_user = re.sub(r"[^a-z0-9_]", "_", clean_email.split("@")[0].lower())[:18] or "user"
+            if len(base_user) < 3:
+                base_user = f"{base_user}_g"
+            candidate_user = f"{base_user}_{secrets.token_hex(2)}"[:24]
+            try:
                 cur.execute(
                     """
-                    SELECT id, username, email, tier
-                    FROM tenants
-                    WHERE LOWER(username) = %s OR LOWER(email) = %s
-                    LIMIT 1;
+                    INSERT INTO tenants (email, username, password_hash, tier, email_verified, auth_provider, google_sub)
+                    VALUES (%s, %s, NULL, 'free', TRUE, 'google', %s)
+                    RETURNING *
                     """,
-                    (clean_lookup.lower(), clean_lookup.lower()),
+                    (clean_email, candidate_user, sub),
                 )
-                tenant = cur.fetchone()
-                if not tenant:
-                    return (
-                        False,
-                        f"No FINCH account exists for '{clean_lookup}'. Please verify your username or email.",
-                    )
-
-                tenant_id = tenant["id"]
-                cur.execute(
-                    """
-                    SELECT id, token_hash, expires_at, used, failed_attempts
-                    FROM password_reset_tokens
-                    WHERE tenant_id = %s AND used = FALSE
-                    ORDER BY id DESC
-                    LIMIT 1;
-                    """,
-                    (tenant_id,),
-                )
-                token_row = cur.fetchone()
-                if not token_row:
-                    return (
-                        False,
-                        "No active verification code found. Click 'Send 6-Digit Verification Code' first.",
-                    )
-
-                token_id = token_row["id"]
-                attempts = int(token_row.get("failed_attempts") or 0)
-                if attempts >= max_attempts:
-                    cur.execute("UPDATE password_reset_tokens SET used = TRUE WHERE id = %s;", (token_id,))
-                    return False, "Too many incorrect code attempts. Request a new verification code."
-
-                expires_at = token_row["expires_at"]
-                if isinstance(expires_at, str):
-                    expires_at = datetime.fromisoformat(expires_at)
-                if expires_at.tzinfo is None:
-                    expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-                if _utcnow() >= expires_at:
-                    cur.execute("UPDATE password_reset_tokens SET used = TRUE WHERE id = %s;", (token_id,))
-                    return False, "This verification code has expired. Request a new verification code."
-
-                submitted_hash = _hash_reset_code(clean_code)
-                if not hmac.compare_digest(token_row["token_hash"], submitted_hash):
-                    new_attempts = attempts + 1
-                    locked = new_attempts >= max_attempts
-                    cur.execute(
-                        """
-                        UPDATE password_reset_tokens
-                        SET failed_attempts = %s, used = %s
-                        WHERE id = %s;
-                        """,
-                        (new_attempts, locked, token_id),
-                    )
-                    remaining = max(0, max_attempts - new_attempts)
-                    if remaining == 0:
-                        return False, "Invalid verification code. Maximum attempts reached—request a new code."
-                    return False, f"Invalid verification code. {remaining} attempt(s) remaining."
-
-                new_hash = _hash_password(new_password)
-                cur.execute(
-                    "UPDATE tenants SET password_hash = %s WHERE id = %s;",
-                    (new_hash, tenant_id),
-                )
-                cur.execute(
-                    "UPDATE password_reset_tokens SET used = TRUE WHERE id = %s;",
-                    (token_id,),
-                )
-                cur.execute(
-                    "INSERT INTO tenant_activity (email, activity) VALUES (%s, %s);",
-                    ((tenant.get("email") or clean_lookup).strip().lower(), "Password reset completed"),
-                )
-
-        return True, "Password updated in database! Your account tier is unchanged—sign in with your new password."
-    except Exception as e:
-        print(f"Reset password error: {e}")
-        return False, "Could not update password in the database due to an internal error."
-    finally:
-        conn.close()
+                return True, "Created account with Google.", dict(cur.fetchone())
+            except IntegrityError:
+                cur.execute("SELECT * FROM tenants WHERE LOWER(email) = %s LIMIT 1", (clean_email,))
+                existing = cur.fetchone()
+                if existing and (not existing.get("google_sub") or existing.get("google_sub") == sub):
+                    return True, "Signed in with Google.", dict(existing)
+                return False, "Unable to complete Google sign-in due to account conflict.", None
 
 
-def save_scenario_db(user: str, scenario_name: str, data_key: str, res: dict) -> bool:
-    conn = db_manager.get_connection()
-    if not conn:
-        return False
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO scenarios (user_id, scenario_name, data_key, revenue, costs, net_profit, profit_margin)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s);
-                    """,
-                    (
-                        user,
-                        scenario_name,
-                        data_key,
-                        res.get("revenue"),
-                        res.get("costs"),
-                        res.get("net_profit"),
-                        res.get("profit_margin"),
-                    ),
-                )
-        return True
-    except Exception as e:
-        print(f"Failed to save scenario: {e}")
-        return False
-    finally:
-        conn.close()
-
-
-def load_scenarios_db(user: str, data_key: str) -> list:
-    conn = db_manager.get_connection()
-    if not conn:
-        return []
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT * FROM scenarios WHERE user_id = %s AND data_key = %s ORDER BY id DESC;",
-                    (user, data_key),
-                )
-                return [dict(row) for row in cur.fetchall()]
-    except Exception as e:
-        print(f"Failed to load scenarios: {e}")
-        return []
-    finally:
-        conn.close()
-
-
-def delete_scenarios_db(user: str, data_key: str):
-    conn = db_manager.get_connection()
-    if not conn:
-        return
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM scenarios WHERE user_id = %s AND data_key = %s;",
-                    (user, data_key),
-                )
-    except Exception as e:
-        print(f"Failed to delete scenarios: {e}")
-    finally:
-        conn.close()
-
-
-def log_tenant_activity(email: str, activity: str, increment_upload: bool = False):
-    conn = db_manager.get_connection()
-    if not conn:
-        return
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO tenant_activity (email, activity) VALUES (%s, %s);",
-                    (email.strip().lower(), activity),
-                )
-    except Exception as e:
-        print(f"Failed to log activity: {e}")
-    finally:
-        conn.close()
-
-
-def get_user_email(username_or_email: str) -> str:
-    lookup = (username_or_email or "").strip().lower()
-    if not lookup:
-        return ""
-    conn = db_manager.get_connection()
-    if not conn:
-        return ""
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT email
-                    FROM tenants
-                    WHERE LOWER(username) = %s OR LOWER(email) = %s
-                    LIMIT 1;
-                    """,
-                    (lookup, lookup),
-                )
-                row = cur.fetchone()
-                if row and row.get("email"):
-                    return str(row["email"]).strip()
-    except Exception as e:
-        print(f"Get user email error: {e}")
-    finally:
-        conn.close()
-    return ""
-
-
-def get_user_tier(email: str) -> str:
-    if not email:
+def resolve_user_tier_from_db(email: str) -> str:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
         return "free"
-    conn = db_manager.get_connection()
-    if not conn:
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT tier, email_verified, auth_provider FROM tenants WHERE LOWER(email) = %s LIMIT 1",
+                (clean_email,),
+            )
+            row = cur.fetchone()
+    if not row:
         return "free"
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT tier FROM tenants WHERE LOWER(email) = %s LIMIT 1;",
-                    (email.strip().lower(),),
-                )
-                row = cur.fetchone()
-                if row and row.get("tier"):
-                    return str(row["tier"]).strip().lower()
-    except Exception:
-        pass
-    finally:
-        conn.close()
-    return "free"
+    if is_verified_admin(
+        clean_email,
+        email_verified=bool(row.get("email_verified")),
+        auth_provider=str(row.get("auth_provider") or "local"),
+    ):
+        return "enterprise"
+    t = str(row.get("tier") or "free").strip().lower()
+    return t if t in {"free", "pro", "enterprise"} else "free"
 
 
-def update_user_tier(email: str, new_tier: str):
-    if not email:
+def update_user_tier(email: str, new_tier: str) -> Tuple[bool, str]:
+    clean_email = (email or "").strip().lower()
+    tier = (new_tier or "").strip().lower()
+    if tier not in {"free", "pro", "enterprise"}:
+        return False, "Invalid tier."
+    with db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE tenants SET tier = %s WHERE LOWER(email) = %s", (tier, clean_email))
+    return True, f"Tier updated to {tier}."
+
+
+def request_password_reset_code(email: str, client_key: str = "default") -> Tuple[bool, str, Optional[str]]:
+    clean_email = (email or "").strip().lower()
+    generic_msg = "If an account exists for that email, a reset code has been sent."
+
+    if _is_locked_out(_RESET_REQUESTS, f"acct:{clean_email}") or _is_locked_out(_RESET_REQUESTS, f"cli:{client_key}"):
+        return True, "Too many reset requests. Please try again later.", None
+
+    _record_failure(_RESET_REQUESTS, f"acct:{clean_email}")
+    _record_failure(_RESET_REQUESTS, f"cli:{client_key}")
+
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT id FROM tenants WHERE LOWER(email) = %s LIMIT 1", (clean_email,))
+            user = cur.fetchone()
+            if not user:
+                return True, generic_msg, None
+
+            code = f"{secrets.randbelow(900000) + 100000:06d}"
+            pepper = _get_reset_pepper()
+            code_hash = hmac.new(
+                pepper.encode("utf-8"),
+                f"reset:{clean_email}:{code}".encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()
+            expires_at = datetime.fromtimestamp(time.time() + 1800, tz=timezone.utc)
+            prior_attempts = _RESET_FAILED_ATTEMPTS.get(clean_email, 0)
+
+            cur.execute(
+                """
+                INSERT INTO password_reset_tokens (email, code_hash, expires_at, used, attempts)
+                VALUES (%s, %s, %s, FALSE, %s)
+                """,
+                (clean_email, code_hash, expires_at, prior_attempts),
+            )
+
+    allow_preview = (get_config_value("ALLOW_RESET_CODE_PREVIEW", "false") or "false").lower() == "true"
+    preview_code = code if (allow_preview and not is_production_env()) else None
+    return True, generic_msg, preview_code
+
+
+def reset_user_password(email: str, code: str, new_password: str) -> Tuple[bool, str]:
+    clean_email = (email or "").strip().lower()
+    clean_code = (code or "").strip()
+
+    if _RESET_FAILED_ATTEMPTS.get(clean_email, 0) >= 5:
+        return False, "Too many invalid reset attempts. Account reset is locked."
+
+    if len(new_password or "") < 10:
+        return False, "New password must be at least 10 characters long."
+
+    pepper = _get_reset_pepper()
+    expected_hash = hmac.new(
+        pepper.encode("utf-8"),
+        f"reset:{clean_email}:{clean_code}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    now_dt = datetime.now(timezone.utc)
+    new_hash = hash_password(new_password)
+
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, code_hash, expires_at, used, attempts
+                FROM password_reset_tokens
+                WHERE LOWER(email) = LOWER(%s) AND used = FALSE
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (clean_email,),
+            )
+            tok = cur.fetchone()
+            if not tok or tok["expires_at"] < now_dt or not hmac.compare_digest(str(tok["code_hash"]), expected_hash):
+                attempts = _RESET_FAILED_ATTEMPTS.get(clean_email, 0) + 1
+                _RESET_FAILED_ATTEMPTS[clean_email] = attempts
+                if tok:
+                    cur.execute("UPDATE password_reset_tokens SET attempts = %s WHERE id = %s", (attempts, tok["id"]))
+                return False, "Invalid or expired reset code."
+
+            cur.execute("UPDATE password_reset_tokens SET used = TRUE WHERE id = %s", (tok["id"],))
+            cur.execute("UPDATE tenants SET password_hash = %s WHERE LOWER(email) = LOWER(%s)", (new_hash, clean_email))
+            _RESET_FAILED_ATTEMPTS.pop(clean_email, None)
+
+    return True, "Password updated successfully."
+
+
+def reserve_daily_quota(email: str, tier: str, free_limit: int = 5) -> Tuple[bool, str]:
+    clean_email = (email or "").strip().lower()
+    if (tier or "").lower() != "free":
+        return True, "Unlimited tier."
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                INSERT INTO tenant_usage (email, usage_date, count)
+                VALUES (%s, %s, 1)
+                ON CONFLICT (email, usage_date)
+                DO UPDATE SET count = tenant_usage.count + 1
+                WHERE tenant_usage.count < %s
+                RETURNING count
+                """,
+                (clean_email, today_str, free_limit),
+            )
+            row = cur.fetchone()
+    if not row:
+        return False, f"Daily free limit ({free_limit}/day) reached."
+    return True, f"Reserved usage ({row['count']}/{free_limit})."
+
+
+def commit_daily_quota(email: str) -> None:
+    return None
+
+
+def refund_daily_quota(email: str, tier: str) -> None:
+    clean_email = (email or "").strip().lower()
+    if (tier or "").lower() != "free":
         return
-    conn = db_manager.get_connection()
-    if not conn:
-        return
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE tenants SET tier = %s WHERE LOWER(email) = %s;",
-                    (new_tier.strip().lower(), email.strip().lower()),
-                )
-    except Exception as e:
-        print(f"Failed to update tier: {e}")
-    finally:
-        conn.close()
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE tenant_usage
+                SET count = GREATEST(0, count - 1)
+                WHERE email = %s AND usage_date = %s
+                """,
+                (clean_email, today_str),
+            )
 
 
-def check_and_increment_daily_usage(email: str, tier: str) -> bool:
-    if not email:
-        return False
-
-    if (tier or "").lower() in ["pro", "enterprise", "admin"]:
-        return True
-
-    conn = db_manager.get_connection()
-    if not conn:
-        return True
-
-    clean_email = email.strip().lower()
-    today_str = date.today().isoformat()
-    daily_limit = 5
-
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO tenant_usage (email, usage_date, uses_count)
-                    VALUES (%s, %s, 1)
-                    ON CONFLICT (email, usage_date)
-                    DO UPDATE SET uses_count = tenant_usage.uses_count + 1
-                    WHERE tenant_usage.uses_count < %s
-                    RETURNING uses_count;
-                    """,
-                    (clean_email, today_str, daily_limit),
-                )
-                row = cur.fetchone()
-                return bool(row)
-    except Exception as e:
-        print(f"Usage check error: {e}")
-        return True
-    finally:
-        conn.close()
+def get_daily_usage_count(email: str) -> int:
+    clean_email = (email or "").strip().lower()
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT count FROM tenant_usage WHERE LOWER(email) = LOWER(%s) AND usage_date = %s LIMIT 1",
+                (clean_email, today_str),
+            )
+            row = cur.fetchone()
+    return int(row["count"]) if row else 0
 
 
-def save_audit_history_db(email: str, report_type: str, file_name: str, totals: dict, advisory: str):
-    conn = db_manager.get_connection()
-    if not conn:
-        return
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO tenant_audits (email, file_name, total_revenue, net_profit, profit_margin, advisory)
-                    VALUES (%s, %s, %s, %s, %s, %s);
-                    """,
-                    (
-                        email.strip().lower(),
-                        file_name,
-                        float(totals.get("total_revenue", 0.0) or 0.0),
-                        float(totals.get("net_profit", 0.0) or 0.0),
-                        float(totals.get("profit_margin", 0.0) or 0.0),
-                        advisory,
-                    ),
-                )
-    except Exception as e:
-        print(f"Failed to save audit history: {e}")
-    finally:
-        conn.close()
+def log_tenant_activity(email: str, action: str, details: Optional[Dict[str, Any]] = None) -> None:
+    clean_email = (email or "").strip().lower()
+    with db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tenant_activity (email, action, details) VALUES (%s, %s, %s)",
+                (clean_email, action, json.dumps(details or {}, default=str)),
+            )
 
 
-def load_user_history_db(email: str) -> list:
-    if not email:
-        return []
-    conn = db_manager.get_connection()
-    if not conn:
-        return []
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT *
-                    FROM tenant_audits
-                    WHERE LOWER(email) = %s
-                    ORDER BY timestamp DESC
-                    LIMIT 20;
-                    """,
-                    (email.strip().lower(),),
-                )
-                return [dict(row) for row in cur.fetchall()]
-    except Exception as e:
-        print(f"Failed to load user history: {e}")
-        return []
-    finally:
-        conn.close()
+def save_audit_history_db(email: str, file_name: str, summary_text: str, kpis: Dict[str, Any]) -> None:
+    clean_email = (email or "").strip().lower()
+    safe_summary = summary_text if (summary_text and summary_text.strip()) else "Summary not available."
+    with db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO tenant_audits (email, file_name, summary_text, kpis_json) VALUES (%s, %s, %s, %s)",
+                (clean_email, file_name, safe_summary, json.dumps(kpis or {}, default=str)),
+            )
+
+
+def load_user_history_db(email: str, limit: int = 20) -> List[Dict[str, Any]]:
+    clean_email = (email or "").strip().lower()
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, file_name, summary_text, kpis_json, created_at
+                FROM tenant_audits
+                WHERE LOWER(email) = LOWER(%s)
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (clean_email, int(limit)),
+            )
+            rows = cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_scenario_db(email: str, scenario_name: str, scenario_data: Dict[str, Any]) -> None:
+    clean_email = (email or "").strip().lower()
+    with db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO scenarios (email, scenario_name, scenario_json) VALUES (%s, %s, %s)",
+                (clean_email, scenario_name, json.dumps(scenario_data or {}, default=str)),
+            )
+
+
+def load_scenarios_db(email: str, limit: int = 25) -> List[Dict[str, Any]]:
+    clean_email = (email or "").strip().lower()
+    with db_connection() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, scenario_name, scenario_json, created_at
+                FROM scenarios
+                WHERE LOWER(email) = LOWER(%s)
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (clean_email, int(limit)),
+            )
+            rows = cur.fetchall()
+    return [dict(r) for r in rows]

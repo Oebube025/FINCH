@@ -1,44 +1,50 @@
 """
 main.py - FINCH FastAPI Backend Service
-Thin API transport layer delegating financial KPI math and Cohere advisory to cfo_engine.py.
+Accepts verified_stats on /api/ai-advisory and raw records on /api/kpis.
 """
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
 import hmac
+import json
+import logging
 import os
-import sys
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from typing import Dict
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
 
-_APP_DIR = Path(__file__).resolve().parent
-_PROJECT_ROOT = _APP_DIR.parent.parent
-for _candidate in (str(_APP_DIR), str(_PROJECT_ROOT)):
-    if _candidate not in sys.path:
-        sys.path.insert(0, _candidate)
+from analysis import make_json_safe
+from cfo_engine import (
+    AdvisoryRequest,
+    AdvisoryResponse,
+    MAX_PAYLOAD_CHARS,
+    compute_kpis_from_records,
+    generate_advisory_from_verified_stats,
+)
 
-try:
-    from backend.app.cfo_engine import (
-        compute_python_financial_kpis,
-        generate_cfo_advisory_payload,
-    )
-except ModuleNotFoundError:
-    from cfo_engine import (
-        compute_python_financial_kpis,
-        generate_cfo_advisory_payload,
-    )
+logger = logging.getLogger("finch.api")
+logging.basicConfig(level=logging.INFO)
 
-app = FastAPI(title="FINCH CFO Advisory API", version="1.1.0")
+_IS_PROD = (os.getenv("ENV") or "").strip().lower() == "production"
+
+app = FastAPI(
+    title="FINCH CFO Advisory API",
+    version="3.0.0",
+    docs_url=None if _IS_PROD else "/docs",
+    redoc_url=None if _IS_PROD else "/redoc",
+    openapi_url=None if _IS_PROD else "/openapi.json",
+)
 
 _raw_origins = (os.getenv("ALLOWED_ORIGINS") or "").strip()
 _allowed_origins = (
     [o.strip() for o in _raw_origins.split(",") if o.strip()]
     if _raw_origins
-    else [
-        "http://localhost:8501",
-        "http://127.0.0.1:8501",
-    ]
+    else ["http://localhost:8501", "http://127.0.0.1:8501"]
 )
 _allow_wildcard = len(_allowed_origins) == 1 and _allowed_origins[0] == "*"
 
@@ -47,55 +53,106 @@ app.add_middleware(
     allow_origins=["*"] if _allow_wildcard else _allowed_origins,
     allow_credentials=not _allow_wildcard,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_headers=["Content-Type", "X-API-Key", "X-User-Id"],
 )
 
-
-class AdvisoryRequest(BaseModel):
-    records: List[Dict[str, Any]] = Field(default_factory=list)
-    currency: str = Field(default="₦", max_length=8)
-    cash_on_hand: Optional[float] = Field(default=None)
-    context_note: str = Field(default="", max_length=2000)
+_RATE_LOCK = threading.Lock()
+_USER_HITS: Dict[str, deque] = defaultdict(deque)
+_GLOBAL_HITS: deque = deque()
+_DAILY_TOKENS: Dict[str, int] = defaultdict(int)
 
 
-def _require_backend_key(x_api_key: Optional[str]) -> None:
-    expected_key = (os.getenv("BACKEND_SECRET_KEY") or "").strip()
-    if not expected_key:
-        raise HTTPException(
-            status_code=503,
-            detail="BACKEND_SECRET_KEY is not configured on the server.",
-        )
-    if not x_api_key or not hmac.compare_digest(x_api_key.strip(), expected_key):
+def require_api_key(x_api_key: str = Header(default="", alias="X-API-Key")) -> None:
+    expected = (os.getenv("BACKEND_SECRET_KEY") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="BACKEND_SECRET_KEY is not configured on the server.")
+    if not x_api_key or not hmac.compare_digest(
+        x_api_key.strip().encode("utf-8"),
+        expected.encode("utf-8"),
+    ):
         raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key.")
 
 
-@app.get("/health")
-def health_check() -> Dict[str, Any]:
-    return {"status": "ok", "service": "finch-cfo-api"}
+def _enforce_rate_and_budget(user_key: str, estimated_tokens: int = 2000) -> None:
+    per_hour = int(os.getenv("AI_RATE_PER_HOUR", "20"))
+    daily_cap = int(os.getenv("AI_DAILY_CAP", "1000"))
+    token_budget = int(os.getenv("COHERE_DAILY_TOKEN_BUDGET", "1500000"))
+    day_key = time.strftime("%Y-%m-%d", time.gmtime())
+    now = time.time()
+
+    with _RATE_LOCK:
+        uq = _USER_HITS[user_key]
+        while uq and now - uq[0] > 3600:
+            uq.popleft()
+        while _GLOBAL_HITS and now - _GLOBAL_HITS[0] > 86400:
+            _GLOBAL_HITS.popleft()
+
+        if len(uq) >= per_hour:
+            raise HTTPException(status_code=429, detail="Hourly AI request limit reached. Please wait a bit and try again.")
+        if len(_GLOBAL_HITS) >= daily_cap:
+            raise HTTPException(status_code=429, detail="Daily AI service capacity reached. Please try again tomorrow.")
+        if _DAILY_TOKENS[day_key] + estimated_tokens > token_budget:
+            raise HTTPException(status_code=503, detail="Daily AI token budget reached. Please try again tomorrow.")
+
+        uq.append(now)
+        _GLOBAL_HITS.append(now)
+        _DAILY_TOKENS[day_key] += estimated_tokens
 
 
-@app.post("/api/kpis")
-def kpis_endpoint(
+def _record_actual_tokens(actual_tokens: int, estimated_tokens: int = 2000) -> None:
+    day_key = time.strftime("%Y-%m-%d", time.gmtime())
+    with _RATE_LOCK:
+        delta = int(actual_tokens) - int(estimated_tokens)
+        _DAILY_TOKENS[day_key] = max(0, _DAILY_TOKENS[day_key] + delta)
+
+
+@app.get("/health", dependencies=[Depends(require_api_key)])
+async def health_check() -> Dict[str, str]:
+    return {"status": "healthy", "service": "FINCH CFO Advisory API", "version": "3.0.0"}
+
+
+@app.post("/api/kpis", dependencies=[Depends(require_api_key)])
+async def kpis_endpoint(payload: Dict[str, object]) -> Dict[str, object]:
+    raw_json = json.dumps(payload, default=str)
+    if len(raw_json) > MAX_PAYLOAD_CHARS:
+        raise HTTPException(status_code=413, detail="Payload exceeds maximum allowed size.")
+    records = payload.get("records") if isinstance(payload.get("records"), list) else []
+    currency = str(payload.get("currency") or "₦")
+    cash_on_hand = payload.get("cash_on_hand")
+    cash_val = float(cash_on_hand) if isinstance(cash_on_hand, (int, float)) else None
+    return await run_in_threadpool(compute_kpis_from_records, records, currency, cash_val)
+
+
+@app.post("/api/ai-advisory", response_model=AdvisoryResponse, dependencies=[Depends(require_api_key)])
+async def ai_advisory_endpoint(
     payload: AdvisoryRequest,
-    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
-) -> Dict[str, Any]:
-    _require_backend_key(x_api_key)
-    return compute_python_financial_kpis(
-        records=payload.records,
-        currency=payload.currency,
-        cash_on_hand=payload.cash_on_hand,
-    )
+    x_user_id: str = Header(default="anonymous", alias="X-User-Id"),
+) -> AdvisoryResponse:
+    safe_payload = make_json_safe(payload.model_dump())
+    serialized = json.dumps(safe_payload, default=str)
+    if len(serialized) > MAX_PAYLOAD_CHARS:
+        raise HTTPException(status_code=413, detail="Request payload too large. Reduce dataset rows or categories.")
 
+    if not safe_payload.get("verified_stats"):
+        raise HTTPException(status_code=422, detail="verified_stats must be provided.")
 
-@app.post("/api/ai-advisory")
-def ai_advisory_endpoint(
-    payload: AdvisoryRequest,
-    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
-) -> Dict[str, Any]:
-    _require_backend_key(x_api_key)
-    return generate_cfo_advisory_payload(
-        records=payload.records,
-        currency=payload.currency,
-        cash_on_hand=payload.cash_on_hand,
-        context_note=payload.context_note,
-    )
+    est_tokens = 6000 if safe_payload.get("deep_committee") else 2500
+    _enforce_rate_and_budget((x_user_id or "anonymous").strip()[:64], estimated_tokens=est_tokens)
+
+    try:
+        result = await run_in_threadpool(
+            generate_advisory_from_verified_stats,
+            safe_payload["verified_stats"],
+            safe_payload.get("saved_scenarios") or [],
+            safe_payload.get("currency") or "₦",
+            safe_payload.get("cash_on_hand"),
+            bool(safe_payload.get("deep_committee", False)),
+            str(safe_payload.get("context_note") or ""),
+        )
+        _record_actual_tokens(int(result.get("tokens_used") or 0), estimated_tokens=est_tokens)
+        return AdvisoryResponse(**result)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Unhandled error in /api/ai-advisory: %s", exc)
+        raise HTTPException(status_code=503, detail="AI CFO service is temporarily unavailable.")

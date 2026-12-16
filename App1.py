@@ -1,1557 +1,691 @@
 """
-App1.py - FINCH Spreadsheet Analyzer, Multi-File Reconciler & Executive CFO Suite
+App1.py - FINCH Streamlit Frontend
+Palette: #0B0F19 / #111827 / #0CA69F / #ECA953 / #EBFFFF
 """
-import json
-import os
-import secrets
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
-import numpy as np
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import json
+import logging
+import secrets
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
 import pandas as pd
 import requests
 import streamlit as st
 
-import database as db
-from analysis import clean_data, detect_outliers, extract_kpis, generate_health_score
-from charts_builder import (
-    make_live_category_figure,
-    make_live_overview_figure,
-    make_live_trend_figure,
-    make_live_what_if_figure,
-)
+from analysis import detect_column_roles, extract_kpis, make_json_safe
+from charts_builder import build_plotly_category_chart, build_plotly_trend_chart, build_what_if_png
+from cfo_engine import payload_digest
 from database import (
-    check_and_increment_daily_usage,
+    commit_daily_quota,
     create_user,
-    get_user_email,
-    get_user_tier,
+    get_config_value,
+    get_daily_usage_count,
+    get_or_create_google_user,
     init_db,
+    is_verified_admin,
     load_scenarios_db,
     load_user_history_db,
+    refund_daily_quota,
     request_password_reset_code,
+    reserve_daily_quota,
     reset_user_password,
+    resolve_user_tier_from_db,
     save_audit_history_db,
-    update_user_tier,
+    save_scenario_db,
+    verify_signup_email_code,
     verify_user,
 )
 from deck_builder import create_executive_deck
 from finch_intro import show_finch_intro
-from reconciler import reconcile_files
+from reconciler import load_uploaded_files, reconcile_files
 from simulator import run_simulation
 
-DEFAULT_REDIRECT_URI = "https://finch-ai-data-analyze.streamlit.app"
-DEFAULT_ADMIN_EMAIL = "oebube025@gmail.com"
-
-# Strict FINCH Palette (#0B0F19, #111827, #0CA69F, #ECA953, #EBFFFF)
-FINCH_BG = "#0B0F19"
-FINCH_NAVY = FINCH_BG
-FINCH_SURFACE = "#111827"
-FINCH_TEAL = "#0CA69F"
-FINCH_GOLD = "#ECA953"
-FINCH_WHITE = "#EBFFFF"
+logger = logging.getLogger("finch.app")
+logging.basicConfig(level=logging.INFO)
 
 st.set_page_config(
-    page_title="FINCH | Executive Financial Intelligence",
-    page_icon="🦅",
+    page_title="FINCH — Executive Financial Intelligence",
+    page_icon="🐦",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
-
-# ---------------------------------------------------------------------------
-# Configuration & Neon Database Helpers
-# ---------------------------------------------------------------------------
-def _get_secret_or_env(key: str, default: str = "") -> str:
-    try:
-        if key in st.secrets:
-            val = st.secrets[key]
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    except Exception:
-        pass
-    env_val = os.getenv(key, "")
-    return env_val.strip() if env_val else default
-
-
-def get_config_value(key: str, default: str = "") -> str:
-    """Reads configuration from environment variables first, then Streamlit secrets."""
-    val = os.getenv(key)
-    if val and str(val).strip():
-        return str(val).strip()
-    try:
-        if key in st.secrets and str(st.secrets[key]).strip():
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return default
-
-
-def _google_oauth_config() -> Dict[str, str]:
-    return {
-        "client_id": _get_secret_or_env("GOOGLE_CLIENT_ID", ""),
-        "client_secret": _get_secret_or_env("GOOGLE_CLIENT_SECRET", ""),
-        "redirect_uri": _get_secret_or_env("GOOGLE_REDIRECT_URI", DEFAULT_REDIRECT_URI),
-        "admin_email": _get_secret_or_env("ADMIN_EMAIL", DEFAULT_ADMIN_EMAIL).strip().lower(),
+FINCH_STYLES = """
+<style>
+    .stApp {
+        background-color: #0B0F19;
+        color: #EBFFFF;
     }
-
-
-def _sync_google_user_to_neon(
-    email: str,
-    full_name: str = "",
-    google_sub: str = "",
-    admin_email: str = "",
-) -> Tuple[bool, str, str]:
-    """
-    Calls get_or_create_google_user in database.py and returns (ok, username, canonical_email).
-    """
-    fn = getattr(db, "get_or_create_google_user", None)
-    if not callable(fn):
-        return False, "", ""
-    try:
-        result = fn(email, full_name, google_sub, admin_email)
-        if isinstance(result, tuple) and len(result) >= 3:
-            return bool(result[0]), str(result[1] or ""), str(result[2] or "").strip().lower()
-    except TypeError:
-        try:
-            result = fn(email, full_name, google_sub)
-            if isinstance(result, tuple) and len(result) >= 3:
-                return bool(result[0]), str(result[1] or ""), str(result[2] or "").strip().lower()
-        except Exception as exc:
-            st.error(f"Google account sync failed: {exc}")
-            return False, "", ""
-    except Exception as exc:
-        st.error(f"Google account sync failed: {exc}")
-        return False, "", ""
-    return False, "", ""
-
-
-def _resolve_user_tier(email: str, admin_email: str) -> str:
-    clean_email = (email or "").strip().lower()
-    if admin_email and clean_email == admin_email:
-        if hasattr(db, "update_user_tier"):
-            try:
-                db.update_user_tier(clean_email, "enterprise")
-            except Exception:
-                pass
-        return "enterprise"
-    if clean_email and hasattr(db, "get_user_tier"):
-        try:
-            tier = db.get_user_tier(clean_email)
-            if isinstance(tier, str) and tier.strip():
-                return tier.strip().lower()
-        except Exception:
-            pass
-    return "free"
-
-
-def _log_activity(email: str, activity_text: str) -> None:
-    if not email or not hasattr(db, "log_tenant_activity"):
-        return
-    try:
-        db.log_tenant_activity(email, activity_text)
-    except Exception:
-        pass
-
-
-# ---------------------------------------------------------------------------
-# FINCH Theme, Intro & Google OAuth Banners
-# ---------------------------------------------------------------------------
-def _ensure_oauth_state() -> str:
-    if "google_oauth_state" not in st.session_state or not st.session_state["google_oauth_state"]:
-        st.session_state["google_oauth_state"] = secrets.token_urlsafe(24)
-    return st.session_state["google_oauth_state"]
-
-
-def build_google_auth_url(state: str, mode: str = "signin") -> str:
-    cfg = _google_oauth_config()
-    params = {
-        "client_id": cfg["client_id"],
-        "redirect_uri": cfg["redirect_uri"],
-        "response_type": "code",
-        "scope": "openid email profile",
-        "state": state,
-        "access_type": "online",
-        "prompt": "select_account",
+    .finch-card {
+        background: #111827;
+        border: 1px solid rgba(12, 166, 159, 0.28);
+        border-radius: 14px;
+        padding: 16px 18px;
+        margin-bottom: 12px;
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
     }
-    if mode == "signup":
-        params["prompt"] = "select_account"
-    return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
+    .finch-kpi-label {
+        color: #94A3B8;
+        font-size: 0.82rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+    }
+    .finch-kpi-value {
+        color: #EBFFFF;
+        font-size: 1.45rem;
+        font-weight: 700;
+        margin-top: 4px;
+    }
+    .finch-badge-gold {
+        display: inline-block;
+        background: rgba(236, 169, 83, 0.16);
+        color: #ECA953;
+        border: 1px solid rgba(236, 169, 83, 0.45);
+        border-radius: 999px;
+        padding: 2px 10px;
+        font-size: 0.78rem;
+        font-weight: 600;
+    }
+</style>
+"""
+st.markdown(FINCH_STYLES, unsafe_allow_html=True)
 
 
-def render_google_auth_banner(mode: str = "signin") -> None:
-    """
-    Renders either the 'Sign in with Google account' banner (mode='signin')
-    or the 'Create account with Google' banner (mode='signup').
-    """
-    cfg = _google_oauth_config()
-    is_signup = mode == "signup"
+@st.cache_resource
+def _cached_init_db() -> bool:
+    init_db()
+    return True
 
-    if is_signup:
-        title = "Create account with Google"
-        subtitle = (
-            "Create your FINCH account in one click and sync your profile, tier, and audit history to Neon."
-        )
-        button_label = "Create account with Google"
-        badge_label = "GOOGLE ACCOUNT SIGN-UP"
-        btn_style = f"background-color:{FINCH_GOLD}; color:{FINCH_BG} !important;"
-    else:
-        title = "Sign in with Google account"
-        subtitle = (
-            "Sign in with your Google account to pick up right where you left off in Neon."
-        )
-        button_label = "Sign in with Google"
-        badge_label = "GOOGLE ACCOUNT SIGN-IN"
-        btn_style = f"background-color:{FINCH_TEAL}; color:{FINCH_BG} !important;"
 
-    if not cfg["client_id"]:
-        st.markdown(
-            f"""
-            <div class="finch-card">
-                <span class="finch-badge-gold">{badge_label}</span>
-                <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.25rem;">
-                    {title}
-                </div>
-                <div class="finch-muted" style="margin-bottom:0.4rem;">{subtitle}</div>
-                <span class="finch-gold-text" style="font-size:0.85rem;">
-                    Set GOOGLE_CLIENT_ID in Streamlit secrets to enable Google OAuth.
-                </span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        return
+_cached_init_db()
 
-    state = _ensure_oauth_state()
-    auth_url = build_google_auth_url(state=state, mode=mode)
 
-    st.markdown(
-        f"""
-        <div class="finch-card">
-            <span class="finch-badge-teal">{badge_label}</span>
-            <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.25rem;">
-                {title}
-            </div>
-            <div class="finch-muted" style="margin-bottom:0.75rem;">{subtitle}</div>
-            <a href="{auth_url}" target="_self" style="display:inline-block; {btn_style} font-weight:700; font-size:0.9rem; padding:0.5rem 1.05rem; border-radius:12px; text-decoration:none !important;">
-                {button_label}
-            </a>
-        </div>
-        """,
-        unsafe_allow_html=True,
+def _oauth_secret() -> str:
+    sec = get_config_value("OAUTH_STATE_SECRET") or get_config_value("BACKEND_SECRET_KEY")
+    if not sec:
+        raise RuntimeError("OAUTH_STATE_SECRET or BACKEND_SECRET_KEY must be configured.")
+    return sec
+
+
+def _sign_oauth_state() -> str:
+    nonce = secrets.token_urlsafe(16)
+    ts = str(int(time.time()))
+    msg = f"{nonce}.{ts}".encode("utf-8")
+    sig = hmac.new(_oauth_secret().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"{nonce}.{ts}.{sig}"
+
+
+def _verify_oauth_state(state_token: str, max_age_sec: int = 600) -> bool:
+    parts = (state_token or "").split(".")
+    if len(parts) != 3:
+        return False
+    nonce, ts_str, sig = parts
+    if not nonce or not ts_str.isdigit():
+        return False
+    ts = int(ts_str)
+    if abs(int(time.time()) - ts) > max_age_sec:
+        return False
+    msg = f"{nonce}.{ts_str}".encode("utf-8")
+    expected_sig = hmac.new(_oauth_secret().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected_sig)
+
+
+def build_google_auth_url() -> Optional[str]:
+    client_id = get_config_value("GOOGLE_CLIENT_ID")
+    redirect_uri = get_config_value("GOOGLE_REDIRECT_URI")
+    if not client_id or not redirect_uri:
+        return None
+    state = _sign_oauth_state()
+    scope = "openid%20email%20profile"
+    return (
+        "https://accounts.google.com/o/oauth2/v2/auth"
+        f"?client_id={client_id}&redirect_uri={redirect_uri}"
+        f"&response_type=code&scope={scope}&state={state}&access_type=offline&prompt=consent"
     )
 
 
-# ---------------------------------------------------------------------------
-# Google OAuth Callback & Session Management
-# ---------------------------------------------------------------------------
-def _post_form_json(url: str, payload: Dict[str, str]) -> Optional[Dict[str, Any]]:
-    encoded = urlencode(payload).encode("utf-8")
-    req = Request(
-        url,
-        data=encoded,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
-    with urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def _get_bearer_json(url: str, access_token: str) -> Optional[Dict[str, Any]]:
-    req = Request(
-        url,
-        headers={"Authorization": f"Bearer {access_token}"},
-        method="GET",
-    )
-    with urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def _clear_oauth_query_params() -> None:
-    for param_key in ("code", "state", "scope", "authuser", "prompt", "error", "error_description"):
-        if param_key in st.query_params:
-            try:
-                del st.query_params[param_key]
-            except Exception:
-                pass
-
-
-def _establish_authenticated_session(
-    username: str,
-    email: str,
-    auth_provider: str,
-    admin_email: str,
-) -> None:
-    clean_email = (email or "").strip().lower()
-    tier = _resolve_user_tier(clean_email, admin_email)
-    resolved_username = username or clean_email.split("@")[0]
-    st.session_state["auth_user"] = {
-        "username": resolved_username,
-        "email": clean_email,
-        "tier": tier,
-        "auth_provider": auth_provider,
-    }
-    st.session_state.authenticated = True
-    st.session_state.username = resolved_username
-    st.session_state.user_email = clean_email
-    st.session_state.nav_state = "app"
-    st.session_state.upgrade_prompt_tier = None
-    st.session_state["google_oauth_state"] = secrets.token_urlsafe(24)
-    _log_activity(clean_email, f"Signed in via {auth_provider}")
-
-
-def handle_google_oauth_callback() -> None:
-    if st.session_state.get("authenticated") or st.session_state.get("auth_user"):
-        return
-
-    qp = st.query_params
-    oauth_error = qp.get("error")
-    if oauth_error:
-        _clear_oauth_query_params()
-        st.error(f"Google sign-in was cancelled or denied ({oauth_error}).")
-        return
-
-    code = qp.get("code")
-    returned_state = qp.get("state")
+def _handle_google_callback() -> None:
+    params = st.query_params
+    code = params.get("code")
+    state = params.get("state")
     if not code:
         return
-
-    expected_state = st.session_state.get("google_oauth_state", "")
-    if not expected_state or not returned_state or returned_state != expected_state:
-        _clear_oauth_query_params()
-        st.error("OAuth state validation failed or session expired. Please try signing in with Google again.")
+    if not _verify_oauth_state(str(state or "")):
+        st.warning("Google sign-in state expired or could not be verified. Please try again.")
         return
 
-    cfg = _google_oauth_config()
-    if not cfg["client_id"] or not cfg["client_secret"]:
-        _clear_oauth_query_params()
-        st.error("Google OAuth client credentials are missing in secrets/environment.")
+    client_id = get_config_value("GOOGLE_CLIENT_ID")
+    client_secret = get_config_value("GOOGLE_CLIENT_SECRET")
+    redirect_uri = get_config_value("GOOGLE_REDIRECT_URI")
+    if not client_id or not client_secret or not redirect_uri:
+        st.error("Google OAuth client settings are incomplete.")
         return
 
     try:
-        token_data = _post_form_json(
+        tok_resp = requests.post(
             "https://oauth2.googleapis.com/token",
-            {
-                "code": str(code),
-                "client_id": cfg["client_id"],
-                "client_secret": cfg["client_secret"],
-                "redirect_uri": cfg["redirect_uri"],
+            data={
+                "code": code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": redirect_uri,
                 "grant_type": "authorization_code",
             },
+            timeout=15,
         )
-        access_token = (token_data or {}).get("access_token", "")
-        if not access_token:
-            _clear_oauth_query_params()
-            st.error("Could not retrieve access token from Google.")
+        tok_resp.raise_for_status()
+        access_token = tok_resp.json().get("access_token")
+        userinfo_resp = requests.get(
+            "https://www.googleapis.com/oauth2/v3/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15,
+        )
+        userinfo_resp.raise_for_status()
+        info = userinfo_resp.json()
+        email_verified_google = bool(info.get("email_verified", False))
+        email = str(info.get("email") or "").strip().lower()
+        sub = str(info.get("sub") or "").strip()
+        if not email_verified_google or not email or not sub:
+            st.error("Google account email is not verified.")
             return
 
-        userinfo = _get_bearer_json(
-            "https://openidconnect.googleapis.com/v1/userinfo",
-            access_token,
-        ) or {}
-
-        email = (userinfo.get("email") or "").strip().lower()
-        email_verified = userinfo.get("email_verified", True)
-        full_name = (userinfo.get("name") or "").strip()
-        google_sub = (userinfo.get("sub") or "").strip()
-
-        if not email or not email_verified:
-            _clear_oauth_query_params()
-            st.error("Google did not return a verified email address.")
+        ok, msg, user_row = get_or_create_google_user(email=email, google_sub=sub, name=str(info.get("name") or ""))
+        if not ok or not user_row:
+            st.error(html.escape(msg))
             return
 
-        ok, username, canonical_email = _sync_google_user_to_neon(
-            email=email,
-            full_name=full_name,
-            google_sub=google_sub,
-            admin_email=cfg["admin_email"],
-        )
-        _clear_oauth_query_params()
-
-        if not ok:
-            st.error("Could not sync your Google account with Neon.")
-            return
-
-        _establish_authenticated_session(
-            username=username,
-            email=canonical_email or email,
-            auth_provider="google",
-            admin_email=cfg["admin_email"],
-        )
+        tier = resolve_user_tier_from_db(email)
+        st.session_state["auth_user"] = {
+            "email": email,
+            "username": user_row.get("username") or email.split("@")[0],
+            "email_verified": True,
+            "auth_provider": "google",
+        }
+        st.session_state["cached_tier"] = tier
+        st.query_params.clear()
         st.rerun()
     except Exception as exc:
-        _clear_oauth_query_params()
-        st.error(f"Google OAuth callback error: {exc}")
+        logger.error("Google OAuth callback error: %s", exc)
+        st.error("Unable to complete Google sign-in.")
 
 
-def apply_finch_theme() -> None:
-    """Applies #0B0F19 canvas and claymorphic card styling within FINCH's palette."""
-    st.markdown(
-        f"""
-        <style>
-            html, body, .stApp,
-            [data-testid="stAppViewContainer"],
-            [data-testid="stAppViewContainer"] > .main,
-            [data-testid="stMain"],
-            .main .block-container {{
-                background-color: {FINCH_BG} !important;
-                color: {FINCH_WHITE} !important;
-            }}
-            [data-testid="stHeader"],
-            [data-testid="stDecoration"],
-            [data-testid="stToolbar"] {{
-                background-color: {FINCH_BG} !important;
-                color: {FINCH_WHITE} !important;
-            }}
-            [data-testid="stSidebar"] {{
-                background-color: {FINCH_BG} !important;
-                border-right: 1px solid rgba(12, 166, 159, 0.35);
-            }}
-            [data-testid="stSidebar"] * {{
-                color: {FINCH_WHITE};
-            }}
-            .finch-intro-seamless,
-            .finch-intro-seamless > div {{
-                background-color: {FINCH_BG} !important;
-            }}
-            [data-testid="stImage"] img {{
-                background-color: {FINCH_BG} !important;
-                border-radius: 16px;
-            }}
-            h1, h2, h3, .finch-heading {{
-                color: {FINCH_WHITE} !important;
-                letter-spacing: -0.01em;
-            }}
-            .finch-gold-text {{
-                color: {FINCH_GOLD} !important;
-                font-weight: 700;
-            }}
-            .finch-muted {{
-                color: rgba(235, 255, 255, 0.82);
-                font-size: 0.96rem;
-                line-height: 1.55;
-            }}
-            .finch-card {{
-                background-color: {FINCH_SURFACE};
-                border: 1px solid rgba(12, 166, 159, 0.35);
-                border-top: 2px solid rgba(235, 255, 255, 0.16);
-                border-radius: 18px;
-                padding: 1.2rem 1.35rem;
-                margin-bottom: 1rem;
-                box-shadow: 0 10px 22px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(235, 255, 255, 0.10);
-            }}
-            .finch-card-gold {{
-                background-color: {FINCH_SURFACE};
-                border: 1px solid rgba(236, 169, 83, 0.55);
-                border-top: 2px solid rgba(236, 169, 83, 0.75);
-                border-radius: 18px;
-                padding: 1.15rem 1.35rem;
-                margin-bottom: 1rem;
-                box-shadow: 0 10px 22px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(236, 169, 83, 0.20);
-            }}
-            .finch-badge-teal {{
-                display: inline-block;
-                background-color: rgba(12, 166, 159, 0.18);
-                color: {FINCH_TEAL};
-                border: 1px solid {FINCH_TEAL};
-                border-radius: 999px;
-                padding: 0.22rem 0.75rem;
-                font-size: 0.78rem;
-                font-weight: 700;
-                margin-bottom: 0.55rem;
-            }}
-            .finch-badge-gold {{
-                display: inline-block;
-                background-color: rgba(236, 169, 83, 0.18);
-                color: {FINCH_GOLD};
-                border: 1px solid {FINCH_GOLD};
-                border-radius: 999px;
-                padding: 0.22rem 0.75rem;
-                font-size: 0.78rem;
-                font-weight: 700;
-                margin-bottom: 0.55rem;
-            }}
-            [data-testid="stMetric"] {{
-                background-color: {FINCH_SURFACE};
-                border: 1px solid rgba(12, 166, 159, 0.35);
-                border-top: 2px solid rgba(235, 255, 255, 0.14);
-                border-radius: 16px;
-                padding: 0.9rem 1.05rem;
-                box-shadow: 0 8px 18px rgba(0, 0, 0, 0.38);
-            }}
-            [data-testid="stMetricLabel"] {{
-                color: rgba(235, 255, 255, 0.80) !important;
-            }}
-            [data-testid="stMetricValue"] {{
-                color: {FINCH_WHITE} !important;
-            }}
-            .stTextInput input, .stSelectbox div[data-baseweb="select"] > div {{
-                background-color: {FINCH_SURFACE} !important;
-                color: {FINCH_WHITE} !important;
-                border-color: rgba(12, 166, 159, 0.45) !important;
-                border-radius: 10px !important;
-            }}
-            .stButton > button[kind="primary"] {{
-                background-color: {FINCH_TEAL} !important;
-                color: {FINCH_BG} !important;
-                border: 1px solid {FINCH_TEAL} !important;
-                font-weight: 700 !important;
-                border-radius: 12px !important;
-                box-shadow: 0 6px 14px rgba(0, 0, 0, 0.35);
-            }}
-            .stButton > button[kind="primary"]:hover {{
-                background-color: {FINCH_GOLD} !important;
-                border-color: {FINCH_GOLD} !important;
-                color: {FINCH_BG} !important;
-            }}
-            .stButton > button:not([kind="primary"]) {{
-                background-color: {FINCH_SURFACE} !important;
-                color: {FINCH_WHITE} !important;
-                border: 1px solid rgba(235, 255, 255, 0.30) !important;
-                border-radius: 12px !important;
-            }}
-            .stButton > button:not([kind="primary"]):hover {{
-                border-color: {FINCH_GOLD} !important;
-                color: {FINCH_GOLD} !important;
-            }}
-            .stTabs [data-baseweb="tab"] {{
-                color: rgba(235, 255, 255, 0.72) !important;
-                font-weight: 600;
-            }}
-            .stTabs [aria-selected="true"] {{
-                color: {FINCH_GOLD} !important;
-                border-bottom-color: {FINCH_GOLD} !important;
-            }}
-            hr {{
-                border-color: rgba(235, 255, 255, 0.16) !important;
-            }}
-        </style>
-        """,
-        unsafe_allow_html=True,
+@st.cache_data(show_spinner=False)
+def _cached_reconcile_and_kpis(
+    file_blobs: List[Tuple[str, bytes]],
+    remove_within_file_dups: bool,
+    currency: str,
+    cash_on_hand: Optional[float],
+    overrides_json: str,
+) -> Dict[str, Any]:
+    class _BytesFile:
+        def __init__(self, fname: str, content: bytes) -> None:
+            self.name = fname
+            self._content = content
+
+        def getvalue(self) -> bytes:
+            return self._content
+
+    loaded = load_uploaded_files([_BytesFile(n, b) for n, b in file_blobs])
+    recon = reconcile_files(loaded, remove_within_file_dups=remove_within_file_dups)
+    overrides = json.loads(overrides_json) if overrides_json else {}
+    kpis = extract_kpis(
+        recon["reconciled_df"],
+        column_overrides=overrides,
+        cash_on_hand=cash_on_hand,
+        duplicate_rows=recon["summary"]["total_duplicate_rows"],
+        reconciliation_summary=recon["summary"],
     )
+    return {
+        "recon": recon,
+        "kpis": kpis,
+    }
 
 
-def render_intro_block(mode: str) -> None:
-    st.markdown('<div class="finch-intro-seamless">', unsafe_allow_html=True)
-    show_finch_intro(mode=mode, bg=FINCH_BG)
-    st.markdown("</div>", unsafe_allow_html=True)
+def extract_live_chart_series(
+    df: pd.DataFrame,
+    kpis: Dict[str, Any],
+) -> Dict[str, Any]:
+    role_info = kpis.get("role_detection") or detect_column_roles(df)
+    rev_col = role_info.get("revenue_column")
+    cost_col = role_info.get("cost_column")
+    profit_col = role_info.get("profit_column")
+    cat_col = role_info.get("category_column")
+    date_col = role_info.get("date_column")
 
-
-def render_friendly_error(badge_label: str, headline: str, description: str) -> None:
-    st.markdown(
-        f"""
-        <div class="finch-card-gold">
-            <span class="finch-badge-gold">{badge_label}</span>
-            <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.3rem;">
-                {headline}
-            </div>
-            <div class="finch-muted">{description}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def extract_live_chart_series(cleaned_df: pd.DataFrame) -> Dict[str, Any]:
-    """Extracts live category and time-period series directly from the cleaned DataFrame."""
-    num_cols = cleaned_df.select_dtypes(include=[np.number]).columns.tolist()
-    rev_col = next((c for c in num_cols if "rev" in c.lower() or "sale" in c.lower() or "inflow" in c.lower()), None)
-    cost_col = next((c for c in num_cols if "cost" in c.lower() or "exp" in c.lower() or "spend" in c.lower()), None)
-    profit_col = next((c for c in num_cols if "profit" in c.lower() or "net" in c.lower()), None)
-
-    primary_val_col = rev_col or (num_cols[0] if num_cols else None)
-
-    cat_df = pd.DataFrame()
-    cat_col_name: Optional[str] = None
-    for col in cleaned_df.columns:
-        if col.startswith("_"):
-            continue
-        if cleaned_df[col].dtype == object:
-            nunique = cleaned_df[col].nunique(dropna=True)
-            if 1 < nunique <= 20 and primary_val_col:
-                cat_col_name = col
-                agg_cols = [c for c in [rev_col, cost_col, profit_col] if c and c != cat_col_name]
-                if not agg_cols:
-                    agg_cols = [primary_val_col]
-                grouped = cleaned_df.groupby(col, dropna=True)[agg_cols].sum()
-                sort_col = rev_col if rev_col in grouped.columns else grouped.columns[0]
-                cat_df = grouped.sort_values(by=sort_col, ascending=False).head(10)
-                break
-
-    trend_df = pd.DataFrame()
-    trend_points: List[Dict[str, Any]] = []
-    date_cols = [
-        c for c in cleaned_df.columns
-        if not c.startswith("_") and any(tok in c.lower() for tok in ("date", "month", "period", "week", "year"))
-    ]
-    if date_cols and primary_val_col:
-        parsed_dates = pd.to_datetime(cleaned_df[date_cols[0]], errors="coerce")
-        if parsed_dates.notna().sum() >= 2:
-            t_df = cleaned_df.assign(_period=parsed_dates.dt.to_period("M").astype(str)).dropna(subset=["_period"])
-            agg_cols = [c for c in [rev_col, cost_col, profit_col] if c]
-            if not agg_cols:
-                agg_cols = [primary_val_col]
-            t_grouped = t_df.groupby("_period")[agg_cols].sum().sort_index().tail(12)
-            trend_df = t_grouped
-            metric_for_trend = rev_col if rev_col in t_grouped.columns else t_grouped.columns[0]
-            trend_points = [
-                {"period": str(idx), "value": float(val)}
-                for idx, val in t_grouped[metric_for_trend].items()
-            ]
-
-    rev_by_cat: Dict[str, float] = {}
-    if not cat_df.empty:
-        target_col = rev_col if rev_col in cat_df.columns else cat_df.columns[0]
-        rev_by_cat = {str(k): float(v) for k, v in cat_df[target_col].items()}
+    agg_cols: List[str] = []
+    for c in (rev_col, cost_col, profit_col):
+        if c and c in df.columns and c not in agg_cols:
+            agg_cols.append(c)
 
     return {
-        "cat_col": cat_col_name,
-        "cat_df": cat_df,
-        "trend_df": trend_df,
-        "trend_points": trend_points,
-        "rev_by_cat": rev_by_cat,
+        "category_series": kpis.get("revenue_by_category") or {},
+        "trend_points": (kpis.get("trend") or {}).get("points") or [],
+        "agg_columns": agg_cols,
+        "date_column": date_col,
+        "category_column": cat_col,
     }
 
 
-def render_live_audit_charts(cleaned_df: pd.DataFrame, totals: dict, currency: str = "₦") -> None:
-    """Renders live claymorphic charts for the CFO audit brief using charts_builder."""
-    series = extract_live_chart_series(cleaned_df)
-    cat_df: pd.DataFrame = series["cat_df"]
-    trend_df: pd.DataFrame = series["trend_df"]
+def _render_auth_screen() -> None:
+    show_finch_intro(mode="splash")
+    google_url = build_google_auth_url()
+    if google_url:
+        st.link_button("Continue with Google", google_url, width="stretch")
 
-    rev = float(totals.get("total_revenue", 0.0) or 0.0)
-    costs = float(totals.get("total_costs", 0.0) or 0.0)
-    profit = float(totals.get("net_profit", 0.0) or 0.0)
+    tab_login, tab_signup, tab_verify, tab_reset = st.tabs(["Sign In", "Create Account", "Verify Email", "Reset Password"])
 
-    st.markdown("### 📉 Live Audit Charts (Plain-English View)")
-    st.caption(
-        "These live charts update automatically as your dataset changes. "
-        "Money Coming In = revenue/sales • Money Kept = net profit • Total Spending = costs/expenses."
-    )
-
-    c_left, c_right = st.columns(2)
-    with c_left:
-        st.markdown("**Money Coming In by Category**")
-        fig_cat = make_live_category_figure(series["rev_by_cat"], currency=currency)
-        if fig_cat is not None:
-            st.plotly_chart(fig_cat, use_container_width=True)
-        elif not cat_df.empty:
-            st.bar_chart(cat_df, height=300)
-        else:
-            st.info(
-                "No category column was detected in this file. "
-                "Showing overall Money Coming In, Money Kept, and Total Spending instead."
-            )
-            fig_ov = make_live_overview_figure(rev, costs, profit, currency=currency)
-            if fig_ov is not None:
-                st.plotly_chart(fig_ov, use_container_width=True)
-            else:
-                overview_df = pd.DataFrame(
-                    {f"Amount ({currency})": [rev, profit, costs]},
-                    index=["Money Coming In", "Money Kept", "Total Spending"],
-                )
-                st.bar_chart(overview_df, height=260)
-
-    with c_right:
-        st.markdown("**How Money Moves Month by Month**")
-        fig_trend = make_live_trend_figure(series["trend_points"], currency=currency)
-        if fig_trend is not None:
-            st.plotly_chart(fig_trend, use_container_width=True)
-        elif not trend_df.empty and len(trend_df) >= 2:
-            st.line_chart(trend_df, height=300)
-        else:
-            st.info(
-                "Add a date or month column with at least two periods to see how money coming in changes over time."
-            )
-
-
-def render_live_what_if_chart(
-    totals: dict,
-    sim_res: dict,
-    rev_adj: int,
-    cost_adj: int,
-    currency: str = "₦",
-) -> None:
-    base_rev = float(totals.get("total_revenue", 0.0) or 0.0)
-    base_cost = float(totals.get("total_costs", 0.0) or 0.0)
-    base_profit = float(totals.get("net_profit", 0.0) or 0.0)
-
-    sim_rev = float(sim_res.get("revenue", 0.0) or 0.0)
-    sim_cost = float(sim_res.get("costs", 0.0) or 0.0)
-    sim_profit = float(sim_res.get("net_profit", 0.0) or 0.0)
-
-    label = f"What-If (Money In {rev_adj:+d}%, Spending {cost_adj:+d}%)"
-    st.markdown("**Live What-If Comparison Chart (Updates Immediately When You Move Sliders)**")
-
-    fig_wi = make_live_what_if_figure(
-        base_rev=base_rev,
-        base_cost=base_cost,
-        base_profit=base_profit,
-        sim_rev=sim_rev,
-        sim_cost=sim_cost,
-        sim_profit=sim_profit,
-        scenario_label=label,
-        currency=currency,
-    )
-    if fig_wi is not None:
-        st.plotly_chart(fig_wi, use_container_width=True)
-    else:
-        comp_df = pd.DataFrame(
-            {
-                "Current File": [base_rev, base_cost, base_profit],
-                label: [sim_rev, sim_cost, sim_profit],
-            },
-            index=["Money Coming In", "Total Spending", "Money Kept (Profit)"],
-        )
-        st.bar_chart(comp_df, height=320)
-
-
-def build_verified_stats(
-    cleaned_df: pd.DataFrame,
-    totals: dict,
-    health_score: float,
-    outliers: list,
-    recon_summary: Optional[Dict[str, Any]] = None,
-) -> dict:
-    series = extract_live_chart_series(cleaned_df)
-    dup_count = (
-        int(recon_summary.get("total_duplicate_rows", 0))
-        if recon_summary
-        else (int(cleaned_df.duplicated().sum()) if not cleaned_df.empty else 0)
-    )
-    cost_val = float(totals.get("total_costs", 0.0) or 0.0)
-    cost_known = bool(totals.get("cost_known", False) or cost_val > 0)
-    return {
-        "metadata": {
-            "total_rows": int(len(cleaned_df)),
-            "data_health_index": int(round(health_score)),
-            "missing_cells": int(cleaned_df.isna().sum().sum()) if not cleaned_df.empty else 0,
-            "duplicate_rows": dup_count,
-            "anomaly_count": int(len(outliers)),
-            "reconciliation": recon_summary or {},
-        },
-        "totals": {
-            "total_revenue": float(totals.get("total_revenue", 0.0) or 0.0),
-            "total_costs": cost_val,
-            "net_profit": float(totals.get("net_profit", 0.0) or 0.0),
-            "profit_margin": float(totals.get("profit_margin", 0.0) or 0.0),
-            "cost_known": cost_known,
-        },
-        "revenue_by_category": series["rev_by_cat"],
-        "trend": {"points": series["trend_points"]},
-        "anomalies": outliers[:5],
-        "warnings": [],
-    }
-
-
-def request_ai_cfo_advisory(
-    user_id: str,
-    verified_stats: dict,
-    saved_scenarios: list,
-    currency: str = "₦",
-    cash_on_hand: Optional[float] = None,
-    deep_committee: bool = False,
-) -> tuple[bool, str, Optional[Dict[str, Any]]]:
-    backend_url = (
-        get_config_value("BACKEND_URL")
-        or get_config_value("BACKEND_API_URL")
-        or get_config_value("FASTAPI_BACKEND_URL")
-    ).rstrip("/")
-    api_key = get_config_value("BACKEND_SECRET_KEY")
-
-    if not backend_url or not api_key:
-        return (
-            False,
-            "The AI CFO backend service is not connected yet. Please configure BACKEND_URL and BACKEND_SECRET_KEY in your environment settings and try again.",
-            None,
-        )
-
-    endpoint = f"{backend_url}/api/ai-advisory"
-    headers = {
-        "Content-Type": "application/json",
-        "X-API-Key": api_key,
-        "X-User-Id": (user_id or "anonymous")[:64],
-    }
-    payload = {
-        "verified_stats": verified_stats,
-        "saved_scenarios": saved_scenarios or [],
-        "currency": currency,
-        "cash_on_hand": cash_on_hand,
-        "deep_committee": bool(deep_committee),
-    }
-
-    try:
-        resp = requests.post(endpoint, json=payload, headers=headers, timeout=60)
-        if resp.status_code == 200:
-            data = resp.json() if resp.content else {}
-            structured = data.get("structured_advisory") if isinstance(data.get("structured_advisory"), dict) else None
-            advisory = (data.get("advisory") or "").strip()
-            if structured or advisory:
-                return True, advisory, structured
-            return False, "The AI CFO backend returned an empty report. Please try running the audit again.", None
-        if resp.status_code == 429:
-            return (
-                False,
-                "You have reached the current AI advisory request limit for this period. Please wait a little while before requesting another report.",
-                None,
-            )
-        if resp.status_code == 413:
-            return (
-                False,
-                "Your dataset summary is too large for a single AI advisory request. Try uploading a smaller file or fewer rows.",
-                None,
-            )
-        return (
-            False,
-            "We could not generate the AI CFO advisory right now due to a temporary backend service issue. Please try again shortly.",
-            None,
-        )
-    except requests.Timeout:
-        return (
-            False,
-            "The AI CFO backend took too long to respond. Please try again in a moment.",
-            None,
-        )
-    except requests.RequestException:
-        return (
-            False,
-            "Unable to reach the AI CFO backend service right now. Please confirm your backend URL is running and try again.",
-            None,
-        )
-    except Exception:
-        return (
-            False,
-            "Something went wrong while generating your AI CFO advisory. Please try again.",
-            None,
-        )
-
-
-def render_structured_advisory(structured: Optional[Dict[str, Any]], fallback_text: str) -> None:
-    if not structured:
-        st.markdown(
-            f"""
-            <div class="finch-card">
-                <span class="finch-badge-teal">CFO AUDIT BRIEF (PLAIN ENGLISH)</span>
-                <div class="finch-muted">{fallback_text}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        return
-
-    verdict = structured.get("executive_verdict") or ""
-    diagnosis = structured.get("margin_and_cash_diagnosis") or ""
-    anomalies = structured.get("anomalies_and_red_flags") or []
-    plan = structured.get("action_plan_30_60_90") or {}
-    slides = structured.get("slide_talking_points") or []
-    missing_flags = structured.get("missing_data_flags") or []
-
-    st.markdown(
-        f"""
-        <div class="finch-card">
-            <span class="finch-badge-teal">THE BIG PICTURE (PLAIN ENGLISH)</span>
-            <div class="finch-muted">{verdict}</div>
-        </div>
-        <div class="finch-card">
-            <span class="finch-badge-gold">MONEY KEPT & CASH HEALTH (WHAT THE NUMBERS MEAN)</span>
-            <div class="finch-muted">{diagnosis}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if anomalies:
-        bullets = "".join(f"<li>{item}</li>" for item in anomalies)
-        st.markdown(
-            f"""
-            <div class="finch-card-gold">
-                <span class="finch-badge-gold">UNUSUAL ENTRIES & WARNING SIGNS</span>
-                <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{bullets}</ul>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    c30, c60, c90 = st.columns(3)
-    for col, title, key in [
-        (c30, "NEXT 30 DAYS", "days_30"),
-        (c60, "DAYS 31 TO 60", "days_60"),
-        (c90, "DAYS 61 TO 90", "days_90"),
-    ]:
-        items = plan.get(key) or []
-        lis = "".join(f"<li>{x}</li>" for x in items) if items else "<li>No specific items listed.</li>"
-        with col:
-            st.markdown(
-                f"""
-                <div class="finch-card">
-                    <span class="finch-badge-teal">{title}</span>
-                    <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{lis}</ul>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-    if slides:
-        slide_rows = "".join(
-            f"<li><strong>{s.get('slide_title', 'Slide')}:</strong> {s.get('key_takeaway', '')}</li>"
-            for s in slides if isinstance(s, dict)
-        )
-        if slide_rows:
-            st.markdown(
-                f"""
-                <div class="finch-card">
-                    <span class="finch-badge-teal">KEY POINTS FOR YOUR PRESENTATION</span>
-                    <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{slide_rows}</ul>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-    if missing_flags:
-        mf_bullets = "".join(f"<li>{m}</li>" for m in missing_flags)
-        st.markdown(
-            f"""
-            <div class="finch-card-gold">
-                <span class="finch-badge-gold">WHAT IS MISSING FROM YOUR SPREADSHEET</span>
-                <ul class="finch-muted" style="margin:0.25rem 0 0 1.1rem;">{mf_bullets}</ul>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-
-apply_finch_theme()
-db_connected = init_db()
-handle_google_oauth_callback()
-
-MASTER_ADMIN_EMAIL = "oebube025@gmail.com"
-PAYMENT_GATEWAY_ENABLED = False
-PLAN_PRICING = {"pro": "₦14,999 / mo", "enterprise": "₦99,000 / mo"}
-
-
-def is_admin_account(db_email: str) -> bool:
-    clean_email = (db_email or "").strip().lower()
-    return bool(clean_email) and clean_email == MASTER_ADMIN_EMAIL.lower()
-
-
-def resolve_user_tier_from_db(db_email: str, payment_verified: bool = False) -> str:
-    clean_email = (db_email or "").strip().lower()
-    if not clean_email:
-        return "free"
-    if is_admin_account(clean_email):
-        if (get_user_tier(clean_email) or "").strip().lower() != "enterprise":
-            update_user_tier(clean_email, "enterprise")
-        return "enterprise"
-    stored_tier = (get_user_tier(clean_email) or "free").strip().lower()
-    if stored_tier in ("pro", "enterprise") and not (PAYMENT_GATEWAY_ENABLED and payment_verified):
-        if stored_tier != "free":
-            update_user_tier(clean_email, "free")
-        return "free"
-    return stored_tier if stored_tier in ("free", "pro", "enterprise") else "free"
-
-
-def render_payment_required_prompt(target_tier: str, user_email: str, is_master_admin: bool) -> None:
-    clean_tier = (target_tier or "pro").strip().lower()
-    price_label = PLAN_PRICING.get(clean_tier, "Custom")
-    if is_master_admin:
-        st.markdown(
-            f"""
-            <div class="finch-card-gold">
-                <span class="finch-badge-gold">MASTER ADMIN • ENTERPRISE ACTIVE</span>
-                <div class="finch-muted">
-                    Your database admin account is set to <strong style="color:{FINCH_GOLD};">ENTERPRISE</strong> with full access.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        return
-    st.markdown(
-        f"""
-        <div class="finch-card-gold">
-            <span class="finch-badge-gold">PAYMENT REQUIRED • {price_label}</span>
-            <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1rem; margin-bottom:0.35rem;">
-                Payment Required to Upgrade to {clean_tier.upper()}
-            </div>
-            <div class="finch-muted">
-                All non-admin accounts must complete payment for <strong style="color:{FINCH_WHITE};">{clean_tier.upper()} ({price_label})</strong>
-                before tier upgrades are unlocked.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-if "nav_state" not in st.session_state:
-    st.session_state.nav_state = "splash"
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-if "username" not in st.session_state:
-    st.session_state.username = ""
-if "user_email" not in st.session_state:
-    st.session_state.user_email = ""
-if "upgrade_prompt_tier" not in st.session_state:
-    st.session_state.upgrade_prompt_tier = None
-if "last_advisory_bundle" not in st.session_state:
-    st.session_state.last_advisory_bundle = None
-if "fp_preview_code" not in st.session_state:
-    st.session_state.fp_preview_code = None
-if "generated_deck_bytes" not in st.session_state:
-    st.session_state.generated_deck_bytes = None
-if "generated_deck_name" not in st.session_state:
-    st.session_state.generated_deck_name = None
-
-# --- 1. Splash ---
-if st.session_state.nav_state == "splash":
-    render_intro_block(mode="splash")
-    st.markdown("<br>", unsafe_allow_html=True)
-    col1, col2, col3 = st.columns([1, 1.3, 1])
-    with col2:
-        if st.button("🚀 Get Started / Enter Workspace", type="primary", use_container_width=True):
-            st.session_state.nav_state = "auth"
-            st.rerun()
-    st.stop()
-
-# --- 2A. Forgot Password (Tier-Agnostic + Account Existence Check + 6-Digit Code) ---
-if not st.session_state.authenticated and st.session_state.nav_state == "forgot_password":
-    render_intro_block(mode="banner")
-    st.markdown(
-        f"""
-        <div class="finch-card">
-            <span class="finch-badge-gold">ACCOUNT RECOVERY</span>
-            <h2 style="margin:0.2rem 0 0.35rem 0;">Reset Your FINCH Password</h2>
-            <div class="finch-muted">
-                Enter your registered username or business email—no tier selection required.
-                First request a 6-digit verification code, then enter the code and your new password.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if not db_connected:
-        render_friendly_error(
-            "DATABASE OFFLINE",
-            "Database Connection Unavailable",
-            "Password reset requires a live database connection.",
-        )
-
-    reset_lookup = st.text_input("Registered Username or Business Email", key="fp_lookup")
-
-    if st.button("📩 Send 6-Digit Verification Code", key="fp_send_code"):
-        if not db_connected:
-            st.error("Database connection is unavailable.")
-        else:
-            ok_code, msg_code, preview_code = request_password_reset_code(reset_lookup, ttl_minutes=15)
-            st.session_state.fp_preview_code = preview_code
-            if ok_code:
-                st.success(msg_code)
-            else:
-                st.error(msg_code)
-
-    if st.session_state.fp_preview_code:
-        st.info(
-            f"Verification Code Preview (SMTP not configured): `{st.session_state.fp_preview_code}` "
-            f"(valid for 15 minutes, single-use)"
-        )
-
-    verification_code = st.text_input("6-Digit Verification Code", max_chars=6, key="fp_code")
-    new_pw = st.text_input("Create New Password", type="password", key="fp_new_pass")
-    confirm_pw = st.text_input("Confirm New Password", type="password", key="fp_confirm_pass")
-
-    col_save, col_back = st.columns([1.4, 1])
-    with col_save:
-        if st.button("💾 Verify Code & Save New Password", type="primary", use_container_width=True):
-            if not reset_lookup.strip() or not verification_code.strip() or not new_pw or not confirm_pw:
-                st.error("Please fill in your username/email, verification code, and both password fields.")
-            elif len(new_pw) < 6:
-                st.error("Choose a new password with at least 6 characters.")
-            elif new_pw != confirm_pw:
-                st.error("New password and confirmation do not match.")
-            else:
-                ok, msg = reset_user_password(reset_lookup, verification_code, new_pw)
-                if ok:
-                    st.session_state.fp_preview_code = None
-                    st.success(msg)
-                else:
-                    st.error(msg)
-    with col_back:
-        if st.button("⬅️ Back to Sign In", use_container_width=True):
-            st.session_state.fp_preview_code = None
-            st.session_state.nav_state = "auth"
-            st.rerun()
-    st.stop()
-
-# --- 2B. Auth Portal ---
-if not st.session_state.authenticated:
-    render_intro_block(mode="banner")
-    st.markdown(
-        f"""
-        <div class="finch-card">
-            <span class="finch-badge-teal">EXECUTIVE FINANCIAL SUITE</span>
-            <h2 style="margin:0.2rem 0 0.3rem 0;">Welcome to <span class="finch-gold-text">FINCH</span></h2>
-            <div class="finch-muted">
-                Plain-English CFO audit briefs, multi-file reconciliation (CSV + Excel), duplicate detection,
-                live claymorphic charts, what-if scenario modeling, and presentation slide decks.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if not db_connected:
-        render_friendly_error("DATABASE OFFLINE", "Database Connection Unavailable", "Sign-in and registration require a live database connection.")
-
-    tab_login, tab_signup = st.tabs(["🔑 Sign In", "📝 Create Account & Choose Tier"])
     with tab_login:
-        render_google_auth_banner(mode="signin")
-        st.subheader("Sign In to Your Workspace")
-        login_input = st.text_input("Username or Email", key="login_user")
-        login_pass = st.text_input("Password", type="password", key="login_pass")
-        col_login_btn, col_forgot_btn = st.columns([1.2, 1])
-        with col_login_btn:
-            if st.button("Sign In", type="primary", use_container_width=True):
-                if not login_input or not login_pass:
-                    st.error("Please provide both username/email and password.")
-                elif not db_connected:
-                    st.error("Database connection is unavailable.")
-                else:
-                    verified_user = verify_user(login_input, login_pass)
-                    if verified_user:
-                        db_email = get_user_email(verified_user)
-                        if not db_email:
-                            st.error("Could not load your account email from the database.")
-                        else:
-                            resolved_tier = resolve_user_tier_from_db(db_email)
-                            st.session_state.authenticated = True
-                            st.session_state.username = verified_user
-                            st.session_state.user_email = db_email
-                            st.session_state["auth_user"] = {
-                                "username": verified_user,
-                                "email": db_email,
-                                "tier": resolved_tier,
-                                "auth_provider": "local",
-                            }
-                            st.session_state.nav_state = "app"
-                            st.session_state.upgrade_prompt_tier = None
-                            st.rerun()
-                    else:
-                        st.error("Invalid credentials.")
-        with col_forgot_btn:
-            if st.button("Forgot Password", use_container_width=True):
-                st.session_state.fp_preview_code = None
-                st.session_state.nav_state = "forgot_password"
+        ident = st.text_input("Email or Username", key="login_ident")
+        pw = st.text_input("Password", type="password", key="login_pw")
+        if st.button("Sign In", key="btn_signin", width="stretch"):
+            ok, user = verify_user(ident, pw, session_key=st.session_state.setdefault("sid", secrets.token_hex(8)))
+            if not ok or not user:
+                st.error("Invalid credentials.")
+            else:
+                email = str(user["email"]).lower()
+                st.session_state["auth_user"] = {
+                    "email": email,
+                    "username": user.get("username") or email.split("@")[0],
+                    "email_verified": bool(user.get("email_verified", False)),
+                    "auth_provider": str(user.get("auth_provider") or "local"),
+                }
+                st.session_state["cached_tier"] = resolve_user_tier_from_db(email)
                 st.rerun()
 
     with tab_signup:
-        render_google_auth_banner(mode="signup")
-        st.subheader("Create a New Account & Select Your Tier")
-        new_user = st.text_input("Choose Username", key="signup_user")
-        new_email = st.text_input("Business Email", key="signup_email")
-        new_pass = st.text_input("Choose Password", type="password", key="signup_pass")
-        selected_tier = st.selectbox(
-            "Select Subscription Tier",
-            options=["free", "pro", "enterprise"],
-            format_func=lambda x: {
-                "free": "Free Tier (₦0 / mo) - 5 analyses/day",
-                "pro": "Pro Tier (₦14,999 / mo) - Payment required to activate",
-                "enterprise": "Enterprise Tier (₦99,000 / mo) - Payment required to activate",
-            }[x],
-        )
-        if st.button("Register Account", type="primary"):
-            if not new_user or not new_email or not new_pass:
-                st.error("All fields are required.")
-            elif "@" not in new_email:
-                st.error("Please enter a valid email address.")
-            elif not db_connected:
-                st.error("Database connection is unavailable.")
+        s_email = st.text_input("Email Address", key="su_email")
+        s_user = st.text_input("Username (a-z, 0-9, _, 3-24 chars)", key="su_user")
+        s_pw = st.text_input("Password (min 10 characters)", type="password", key="su_pw")
+        st.caption("New accounts start on the Free tier and require email verification.")
+        if st.button("Create Free Account", key="btn_signup", width="stretch"):
+            ok, msg, dev_code = create_user(s_email, s_user, s_pw)
+            if ok:
+                st.success(msg)
+                if dev_code:
+                    st.info(f"Development verification code: {html.escape(dev_code)}")
             else:
-                assigned_tier = "enterprise" if is_admin_account(new_email) else "free"
-                created_ok, created_msg = create_user(new_user, new_email, new_pass, tier=assigned_tier)
-                if created_ok:
-                    if selected_tier in ("pro", "enterprise") and assigned_tier != "enterprise":
-                        st.success(f"{created_msg} Account starts on Free; complete payment to activate {selected_tier.upper()}.")
-                    else:
-                        st.success(created_msg)
-                else:
-                    st.error(created_msg)
+                st.error(msg)
 
-    st.markdown("<br>", unsafe_allow_html=True)
-    if st.button("⬅️ Back to Welcome Splash"):
-        st.session_state.nav_state = "splash"
-        st.rerun()
-    st.stop()
+    with tab_verify:
+        v_email = st.text_input("Account Email", key="ve_email")
+        v_code = st.text_input("6-Digit Verification Code", key="ve_code")
+        if st.button("Verify Email", key="btn_verify_email", width="stretch"):
+            ok, msg = verify_signup_email_code(v_email, v_code)
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
 
-# --- 3. Authenticated Workspace ---
-user_email = st.session_state.user_email
-is_master_admin = is_admin_account(user_email)
-user_tier = resolve_user_tier_from_db(user_email)
+    with tab_reset:
+        r_email = st.text_input("Account Email", key="rs_email")
+        if st.button("Request Reset Code", key="btn_req_reset"):
+            ok, msg, preview = request_password_reset_code(r_email, client_key=st.session_state.setdefault("sid", secrets.token_hex(8)))
+            st.info(msg)
+            if preview:
+                st.caption(f"Preview code: {html.escape(preview)}")
+        r_code = st.text_input("Reset Code", key="rs_code")
+        r_new_pw = st.text_input("New Password (min 10 characters)", type="password", key="rs_new_pw")
+        if st.button("Update Password", key="btn_do_reset", width="stretch"):
+            ok, msg = reset_user_password(r_email, r_code, r_new_pw)
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
 
-with st.sidebar:
-    st.markdown("### <span class='finch-gold-text'>FINCH</span> Workspace", unsafe_allow_html=True)
-    st.markdown(
-        f"""
-        <div class="finch-card">
-            <div style="color:{FINCH_WHITE}; font-weight:700;">{st.session_state.username}</div>
-            <div class="finch-muted" style="font-size:0.85rem; margin-bottom:0.5rem;">{user_email}</div>
-            <span class="finch-badge-gold">{"MASTER ADMIN • ENTERPRISE" if is_master_admin else user_tier.upper() + " TIER"}</span>
-        </div>
-        """,
-        unsafe_allow_html=True,
+
+def _request_ai_cfo(
+    verified_stats: Dict[str, Any],
+    saved_scenarios: List[Dict[str, Any]],
+    currency: str,
+    cash_on_hand: Optional[float],
+    deep_committee: bool,
+    user_email: str,
+) -> Dict[str, Any]:
+    backend_url = (get_config_value("BACKEND_API_URL") or get_config_value("BACKEND_URL") or "").rstrip("/")
+    api_key = get_config_value("BACKEND_SECRET_KEY") or ""
+    if not backend_url or not api_key:
+        return {
+            "advisory": "AI CFO backend is not configured. Using local summary.",
+            "advisory_text": "AI CFO backend is not configured. Using local summary.",
+            "structured_advisory": {},
+            "ai_generated": False,
+            "status_note": "Backend URL or API key missing",
+        }
+
+    payload = make_json_safe({
+        "verified_stats": {k: v for k, v in verified_stats.items() if k != "cleaned_df"},
+        "saved_scenarios": saved_scenarios,
+        "currency": currency,
+        "cash_on_hand": cash_on_hand,
+        "deep_committee": deep_committee,
+    })
+
+    try:
+        resp = requests.post(
+            f"{backend_url}/api/ai-advisory",
+            json=payload,
+            headers={"X-API-Key": api_key, "X-User-Id": user_email},
+            timeout=45,
+        )
+        if resp.status_code == 429:
+            return {
+                "advisory": "Rate limit reached. Please wait a moment and try again.",
+                "advisory_text": "Rate limit reached. Please wait a moment and try again.",
+                "structured_advisory": {},
+                "ai_generated": False,
+                "status_note": "Rate limit reached (429)",
+            }
+        resp.raise_for_status()
+        data = resp.json()
+        adv_txt = str(data.get("advisory_text") or data.get("advisory") or "").strip() or "No summary returned."
+        return {
+            "advisory": adv_txt,
+            "advisory_text": adv_txt,
+            "structured_advisory": data.get("structured_advisory") or {},
+            "ai_generated": bool(data.get("ai_generated", False)),
+            "status_note": str(data.get("status_note") or ""),
+        }
+    except Exception as exc:
+        logger.error("AI CFO request failed: %s", exc)
+        return {
+            "advisory": "AI service is currently unavailable; displaying local summary.",
+            "advisory_text": "AI service is currently unavailable; displaying local summary.",
+            "structured_advisory": {},
+            "ai_generated": False,
+            "status_note": "AI service unavailable",
+        }
+
+
+def main() -> None:
+    _handle_google_callback()
+
+    if "auth_user" not in st.session_state:
+        _render_auth_screen()
+        return
+
+    auth_user = st.session_state["auth_user"]
+    user_email = str(auth_user["email"]).lower()
+    username = str(auth_user.get("username") or user_email.split("@")[0])
+    tier = str(st.session_state.get("cached_tier") or resolve_user_tier_from_db(user_email))
+    admin_flag = is_verified_admin(
+        user_email,
+        email_verified=bool(auth_user.get("email_verified", False)),
+        auth_provider=str(auth_user.get("auth_provider") or "local"),
     )
 
-    if not is_master_admin and user_tier == "free":
+    show_finch_intro(mode="banner")
+
+    top_c1, top_c2, top_c3 = st.columns([5, 1.5, 1.2])
+    with top_c1:
+        safe_user = html.escape(username)
+        safe_tier = html.escape(tier.upper())
+        admin_badge = '<span class="finch-badge-gold">ADMIN</span>' if admin_flag else ""
         st.markdown(
-            f"""
-            <div class="finch-card">
-                <div style="color:{FINCH_TEAL}; font-weight:700; margin-bottom:0.25rem;">Free Tier Allowance</div>
-                <div class="finch-muted" style="font-size:0.85rem;">Includes <strong>5 analyses per day</strong>.</div>
-            </div>
-            """,
+            f'<div class="finch-card">Signed in as <strong>{safe_user}</strong> · Tier: <strong>{safe_tier}</strong> {admin_badge}</div>',
             unsafe_allow_html=True,
         )
-        col_p, col_e = st.columns(2)
-        with col_p:
-            if st.button("Upgrade to Pro", use_container_width=True):
-                st.session_state.upgrade_prompt_tier = "pro"
-        with col_e:
-            if st.button("Upgrade to Enterprise", use_container_width=True):
-                st.session_state.upgrade_prompt_tier = "enterprise"
-        if st.session_state.upgrade_prompt_tier in ["pro", "enterprise"]:
-            render_payment_required_prompt(st.session_state.upgrade_prompt_tier, user_email, is_master_admin)
+    with top_c2:
+        if st.button("Refresh Tier", key="btn_refresh_tier", width="stretch"):
+            st.session_state["cached_tier"] = resolve_user_tier_from_db(user_email)
+            st.rerun()
+    with top_c3:
+        if st.button("Sign Out", key="btn_signout", width="stretch"):
+            st.session_state.clear()
+            st.rerun()
 
-    if st.button("🔒 Sign Out", use_container_width=True):
-        st.session_state.authenticated = False
-        st.session_state.username = ""
-        st.session_state.user_email = ""
-        st.session_state.pop("auth_user", None)
-        st.session_state.upgrade_prompt_tier = None
-        st.session_state.last_advisory_bundle = None
-        st.session_state.fp_preview_code = None
-        st.session_state.generated_deck_bytes = None
-        st.session_state.generated_deck_name = None
-        st.session_state.nav_state = "splash"
-        st.rerun()
+    with st.sidebar:
+        st.header("FINCH Controls")
+        currency = st.text_input("Currency Symbol", value="₦", max_chars=6)
+        cash_input = st.number_input("Cash on Hand (optional)", min_value=0.0, value=0.0, step=1000.0)
+        cash_on_hand: Optional[float] = float(cash_input) if cash_input > 0 else None
+        remove_within_dups = st.checkbox(
+            "Also remove identical rows within a file (may remove genuine repeat sales)",
+            value=False,
+        )
+        deep_committee = st.checkbox("Deep CFO Committee (3-step review)", value=False)
+        st.caption(f"Daily usage today: {get_daily_usage_count(user_email)} / 5 (Free limit)")
 
-    st.markdown("---")
-    st.markdown("### 📂 Upload Spreadsheets")
-    uploaded_files = st.file_uploader(
-        "Upload one or more CSV / Excel files",
-        type=["csv", "xlsx", "xls"],
-        accept_multiple_files=True,
-        help="Upload a single file or mix multiple .csv and .xlsx/.xls files to compare and detect duplicates.",
-    )
-    auto_deduplicate = st.checkbox(
-        "Remove detected duplicates from CFO KPIs & Charts",
-        value=True,
-        help="Prevents duplicate rows across CSV/Excel files from inflating revenue or expenses.",
-    )
+        uploaded_files = st.file_uploader(
+            "Upload CSV or Excel files",
+            type=["csv", "xlsx", "xls"],
+            accept_multiple_files=True,
+        )
 
-st.markdown(
-    f"""
-    <div class="finch-card">
-        <span class="finch-badge-teal">PLAIN-ENGLISH CFO WORKSPACE</span>
-        <h1 style="margin:0.15rem 0 0.3rem 0; font-size:1.85rem;">
-            <span class="finch-gold-text">FINCH</span> Executive Financial Intelligence
-        </h1>
-        <div class="finch-muted">
-            Upload one or multiple <strong>CSV and Excel</strong> files to automatically detect duplicate rows,
-            reconcile numbers across files, and generate plain-English CFO briefs & claymorphic presentations.
-        </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+    if not uploaded_files:
+        st.info("Upload one or more CSV or Excel files in the sidebar to begin financial analysis.")
+        return
 
-if not uploaded_files:
-    st.markdown(
-        f"""
-        <div class="finch-card">
-            <span class="finch-badge-gold">READY FOR UPLOAD</span>
-            <div style="color:{FINCH_WHITE}; font-weight:700; font-size:1.05rem; margin-bottom:0.25rem;">
-                Upload Financial Spreadsheets to Begin
-            </div>
-            <div class="finch-muted">
-                Select one or multiple <code>.csv</code>, <code>.xlsx</code>, or <code>.xls</code> files in the sidebar
-                to run duplicate detection, cross-file reconciliation, and CFO analysis.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    st.stop()
+    file_blobs = [(f.name, f.getvalue()) for f in uploaded_files]
+    inputs_fingerprint = hashlib.sha256(
+        json.dumps([(n, hashlib.sha256(b).hexdigest()) for n, b in file_blobs]).encode("utf-8")
+        + f"|dup={remove_within_dups}|curr={currency}|cash={cash_on_hand}".encode("utf-8")
+    ).hexdigest()
 
-recon_result = reconcile_files(uploaded_files, deduplicate_for_analysis=auto_deduplicate)
-for warn_msg in recon_result.get("warnings", []):
-    st.warning(warn_msg)
+    if st.session_state.get("_last_inputs_fp") != inputs_fingerprint:
+        st.session_state["_last_inputs_fp"] = inputs_fingerprint
+        st.session_state.pop("advisory_bundle", None)
+        st.session_state.pop("deck_bytes_cache", None)
 
-if not recon_result.get("ok"):
-    render_friendly_error(
-        "FILE READ ISSUE",
-        "Could Not Read Uploaded Files",
-        "Please verify that your CSV or Excel files contain valid tabular rows.",
-    )
-    st.stop()
+    try:
+        cached = _cached_reconcile_and_kpis(
+            file_blobs=file_blobs,
+            remove_within_file_dups=remove_within_dups,
+            currency=currency,
+            cash_on_hand=cash_on_hand,
+            overrides_json=json.dumps(st.session_state.get("col_overrides") or {}),
+        )
+    except Exception as exc:
+        st.error(html.escape(f"File processing error: {exc}"))
+        return
 
-recon_summary = recon_result["summary"]
-cleaned_df = clean_data(recon_result["reconciled_df"])
-totals = extract_kpis(cleaned_df)
-health_score = generate_health_score(cleaned_df)
-outliers = detect_outliers(cleaned_df)
+    recon = cached["recon"]
+    base_kpis = cached["kpis"]
+    rec_df: pd.DataFrame = base_kpis["cleaned_df"]
+    role_info = base_kpis["role_detection"]
 
-bundle_label = ", ".join(f.name for f in uploaded_files)
-if len(bundle_label) > 80:
-    bundle_label = f"{len(uploaded_files)} files ({uploaded_files[0].name} + {len(uploaded_files) - 1} more)"
+    with st.sidebar:
+        st.subheader("Column Mapping")
+        col_options = [""] + [str(c) for c in rec_df.columns if not str(c).startswith("_")]
+        cur_rev = role_info.get("revenue_column") or ""
+        cur_cost = role_info.get("cost_column") or ""
+        cur_cat = role_info.get("category_column") or ""
+        cur_date = role_info.get("date_column") or ""
 
-tab_audit, tab_recon, tab_deck_whatif, tab_history = st.tabs([
-    "📊 1. CFO Audit Brief & Live Charts",
-    "🔍 2. Multi-File Reconciliation & Duplicates",
-    "📈 3. What-If Scenarios & PowerPoint Deck",
-    "📜 4. Past Audits",
-])
+        sel_rev = st.selectbox("Revenue Column", col_options, index=col_options.index(cur_rev) if cur_rev in col_options else 0)
+        sel_cost = st.selectbox("Cost / Expense Column", col_options, index=col_options.index(cur_cost) if cur_cost in col_options else 0)
+        sel_cat = st.selectbox("Category Column", col_options, index=col_options.index(cur_cat) if cur_cat in col_options else 0)
+        sel_date = st.selectbox("Date / Period Column", col_options, index=col_options.index(cur_date) if cur_date in col_options else 0)
 
-with tab_audit:
-    st.header("Plain-English Financial Audit Brief")
+        new_overrides = {
+            "revenue_col": sel_rev or None,
+            "cost_col": sel_cost or None,
+            "category_col": sel_cat or None,
+            "date_col": sel_date or None,
+        }
+        if new_overrides != (st.session_state.get("col_overrides") or {}):
+            st.session_state["col_overrides"] = new_overrides
+            st.rerun()
+
+    totals = base_kpis["totals"]
+    meta = base_kpis["metadata"]
+    rev_str = f"{currency}{totals['total_revenue']:,.2f}" if totals["total_revenue"] is not None else "Not available"
+    cost_str = f"{currency}{totals['total_costs']:,.2f}" if totals["total_costs"] is not None else "Not available - add a cost/expense column"
+    profit_str = f"{currency}{totals['net_profit']:,.2f}" if totals["net_profit"] is not None else "Not available"
+    margin_str = f"{totals['profit_margin']:.2f}%" if totals["profit_margin"] is not None else "Not available"
+
+    c1, c2, c3, c4 = st.columns(4)
+    for col_box, lbl, val in [
+        (c1, "Total Revenue", rev_str),
+        (c2, "Total Costs", cost_str),
+        (c3, "Net Profit", profit_str),
+        (c4, "Profit Margin", margin_str),
+    ]:
+        col_box.markdown(
+            f'<div class="finch-card"><div class="finch-kpi-label">{html.escape(lbl)}</div><div class="finch-kpi-value">{html.escape(val)}</div></div>',
+            unsafe_allow_html=True,
+        )
+
     st.caption(
-        "Money Coming In = revenue/sales • Money Left Over = net profit after expenses • "
-        "Share Kept = profit margin • Health Score = data completeness & cleanliness."
+        f"Detected: revenue={role_info.get('revenue_column') or 'None'}, "
+        f"cost={role_info.get('cost_column') or 'None'} · Data Health: {meta['data_health_index']} ({meta['health_grade']})"
     )
 
-    if recon_summary.get("total_duplicate_rows", 0) > 0:
-        dup_total = recon_summary["total_duplicate_rows"]
-        cross_dups = recon_summary["cross_file_duplicates"]
-        within_dups = recon_summary["within_file_duplicates"]
-        action_note = (
-            "excluded from the KPI totals below so your numbers are not double-counted."
-            if auto_deduplicate
-            else "currently included in the KPI totals below (toggle in sidebar to remove)."
-        )
-        st.info(
-            f"Duplicate Alert: Detected {dup_total} duplicate row(s) "
-            f"({cross_dups} across files, {within_dups} within the same file). "
-            f"Duplicates are {action_note} Inspect them in Tab 2."
-        )
+    tab1, tab2, tab3, tab4 = st.tabs(["CFO Audit & Charts", "Reconciliation", "What-If & Deck", "Audit History"])
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Money Coming In (Revenue)", f"₦{totals.get('total_revenue', 0):,.2f}")
-    col2.metric("Money Left Over (Net Profit)", f"₦{totals.get('net_profit', 0):,.2f}")
-    col3.metric("Share Kept (Profit Margin)", f"{totals.get('profit_margin', 0):.2f}%")
-    col4.metric("Data Health Score", f"{health_score}/100")
+    quota_blocked = False
+    chart_series = extract_live_chart_series(rec_df, base_kpis)
 
-    render_live_audit_charts(cleaned_df, totals, currency="₦")
+    with tab1:
+        ch1, ch2 = st.columns(2)
+        with ch1:
+            st.plotly_chart(build_plotly_category_chart(chart_series["category_series"], currency), width="stretch")
+        with ch2:
+            st.plotly_chart(build_plotly_trend_chart(chart_series["trend_points"], currency), width="stretch")
 
-    st.markdown("---")
-    opt_c1, opt_c2 = st.columns([1.4, 1.6])
-    with opt_c1:
-        cash_input = st.number_input(
-            "Cash in Bank Right Now (₦) — Optional",
-            min_value=0.0,
-            value=0.0,
-            step=10000.0,
-            help="Optional: enter cash on hand to check how long your cash lasts.",
-        )
-    with opt_c2:
-        deep_committee = st.checkbox("3-Pass CFO Committee Review (uses 3x AI calls)", value=False)
-
-    cash_to_send: Optional[float] = float(cash_input) if cash_input > 0 else None
-
-    if st.button("🚀 Generate Detailed Plain-English CFO Brief", type="primary"):
-        if not is_master_admin and user_tier == "free":
-            if not check_and_increment_daily_usage(user_email, user_tier):
-                render_friendly_error(
-                    "DAILY LIMIT REACHED",
-                    "Daily Free Limit Reached",
-                    "You have used all 5 free analyses for today. Upgrade to Pro (₦14,999/mo) or Enterprise (₦99,000/mo) for unlimited uploads.",
-                )
-                st.stop()
-
-        with st.spinner("Crunching your reconciled numbers and writing your plain-English CFO audit brief..."):
-            verified_stats = build_verified_stats(
-                cleaned_df,
-                totals,
-                health_score,
-                outliers,
-                recon_summary=recon_summary,
-            )
-            saved_scenarios = load_scenarios_db(st.session_state.username, bundle_label)
-            ok, result_text, structured_data = request_ai_cfo_advisory(
-                user_id=user_email or st.session_state.username,
-                verified_stats=verified_stats,
-                saved_scenarios=saved_scenarios,
-                currency="₦",
-                cash_on_hand=cash_to_send,
-                deep_committee=deep_committee,
-            )
-            if ok:
-                st.session_state.last_advisory_bundle = {
-                    "file_name": bundle_label,
-                    "fallback_text": result_text,
-                    "structured": structured_data,
-                    "cash_on_hand": cash_to_send,
-                }
-                st.success("CFO Audit Brief ready!")
-                save_audit_history_db(user_email, "Executive Audit", bundle_label, totals, result_text)
+        if st.button("Run AI CFO Advisory Audit", key="btn_run_cfo", width="stretch"):
+            allowed, q_msg = reserve_daily_quota(user_email, tier, free_limit=5)
+            if not allowed:
+                quota_blocked = True
+                st.warning(q_msg)
             else:
-                st.session_state.last_advisory_bundle = None
-                render_friendly_error("ADVISORY NOTICE", "AI CFO Advisory Could Not Be Completed", result_text)
+                saved_sc = load_scenarios_db(user_email)
+                bundle = _request_ai_cfo(
+                    verified_stats=base_kpis,
+                    saved_scenarios=saved_sc,
+                    currency=currency,
+                    cash_on_hand=cash_on_hand,
+                    deep_committee=deep_committee,
+                    user_email=user_email,
+                )
+                if bundle.get("ai_generated"):
+                    commit_daily_quota(user_email)
+                else:
+                    refund_daily_quota(user_email, tier)
 
-    bundle = st.session_state.get("last_advisory_bundle")
-    if isinstance(bundle, dict) and bundle.get("file_name") == bundle_label:
-        render_structured_advisory(bundle.get("structured"), bundle.get("fallback_text") or "")
+                bundle_hash = payload_digest({"fp": inputs_fingerprint, "adv": bundle.get("advisory_text", "")})
+                st.session_state["advisory_bundle"] = {"hash": bundle_hash, "data": bundle}
+                file_names_joined = ", ".join(n for n, _ in file_blobs)
+                save_audit_history_db(
+                    user_email,
+                    file_names_joined,
+                    bundle.get("advisory_text") or "Summary unavailable.",
+                    base_kpis.get("totals") or {},
+                )
 
-with tab_recon:
-    st.header("Multi-File Reconciliation & Duplicate Row Detection")
-    st.caption(
-        "Compares all uploaded CSV and Excel sheets simultaneously, normalizes headers and numbers, "
-        "and separates unique transactions from duplicate or unmatched records."
-    )
+        adv_store = st.session_state.get("advisory_bundle")
+        if adv_store:
+            bdata = adv_store["data"]
+            if not bdata.get("ai_generated"):
+                st.warning(html.escape(bdata.get("status_note") or "template summary, AI unavailable"))
+            st.markdown(bdata.get("advisory_text") or "")
 
-    r1, r2, r3, r4 = st.columns(4)
-    r1.metric("Files / Sheets Loaded", f"{recon_summary['files_loaded']}")
-    r2.metric("Total Raw Rows", f"{recon_summary['total_raw_rows']:,}")
-    r3.metric(
-        "Duplicate Rows Found",
-        f"{recon_summary['total_duplicate_rows']:,}",
-        f"{recon_summary['cross_file_duplicates']} cross-file",
-    )
-    r4.metric("Clean Unique Rows", f"{recon_summary['clean_unique_rows']:,}")
+        if base_kpis.get("anomalies"):
+            st.subheader("Flagged Anomalies")
+            for a in base_kpis["anomalies"][:10]:
+                st.markdown(
+                    f"- **{html.escape(str(a.get('location', '')))}** — {html.escape(str(a.get('column', '')))}: "
+                    f"`{html.escape(str(a.get('value', '')))}`"
+                )
 
-    if recon_summary.get("match_keys_used"):
-        st.caption(f"Matching key fields used: `{', '.join(recon_summary['match_keys_used'])}`")
-
-    st.subheader("Per-File Breakdown (CSV & Excel Comparison)")
-    st.dataframe(recon_result["source_breakdown"], use_container_width=True, hide_index=True)
-
-    duplicates_df: pd.DataFrame = recon_result["duplicates_df"]
-    st.subheader(f"Detected Duplicate Rows ({len(duplicates_df)})")
-    if not duplicates_df.empty:
-        st.warning(
-            f"Estimated monetary impact of duplicate rows ({recon_summary['primary_amount_col']}): "
-            f"₦{recon_summary['duplicate_amount_impact']:,.2f}"
+    with tab2:
+        r_sum = recon["summary"]
+        st.write(
+            f"Input rows: **{r_sum['total_input_rows']}** | "
+            f"Total duplicates: **{r_sum['total_duplicate_rows']}** "
+            f"(Within-file: **{r_sum['within_file_duplicates']}**, Cross-file: **{r_sum['cross_file_duplicates']}**) | "
+            f"Removed: **{r_sum['removed_count']}**, Flagged only: **{r_sum['flagged_only_count']}**"
         )
-        display_dup = duplicates_df.drop(columns=["_match_key"], errors="ignore")
-        st.dataframe(display_dup, use_container_width=True, hide_index=True)
-        st.download_button(
-            label="📥 Download Duplicate Rows Report (.csv)",
-            data=display_dup.to_csv(index=False).encode("utf-8"),
-            file_name=f"FINCH_Duplicates_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv",
+        st.caption(
+            f"Monetary impact — Removed: {currency}{r_sum['removed_monetary_impact']:,.2f} | "
+            f"Flagged only: {currency}{r_sum['flagged_monetary_impact']:,.2f}"
         )
-    else:
-        st.success("No duplicate rows were detected across your uploaded files.")
+        if not recon["duplicates_df"].empty:
+            st.dataframe(recon["duplicates_df"], width="stretch")
+        st.dataframe(rec_df.head(200), width="stretch")
 
-    if recon_summary.get("is_multi_file"):
-        st.markdown("---")
-        unmatched_df: pd.DataFrame = recon_result["unmatched_df"]
-        matched_df: pd.DataFrame = recon_result["matched_df"]
+    with tab3:
+        rev_adj = st.slider("Revenue Adjustment (%)", min_value=-50.0, max_value=100.0, value=0.0, step=1.0)
+        if totals["cost_known"]:
+            cost_adj = st.slider("Cost Adjustment (%)", min_value=-50.0, max_value=100.0, value=0.0, step=1.0)
+        else:
+            cost_adj = 0.0
+            st.info("Cost slider disabled: no cost/expense column detected.")
 
-        m_col1, m_col2 = st.columns(2)
-        m_col1.metric("Cross-File Matched Rows", f"{len(matched_df):,}")
-        m_col2.metric(
-            "Single-File Unmatched Rows",
-            f"{len(unmatched_df):,}",
-            f"₦{recon_summary['unmatched_amount_impact']:,.2f}",
+        sim_res = run_simulation(
+            totals=totals,
+            revenue_adj_pct=rev_adj,
+            cost_adj_pct=cost_adj,
+            cash_on_hand=cash_on_hand,
+            periods=meta.get("periods_detected", 1),
         )
 
-        if not unmatched_df.empty:
-            st.subheader("Records Appearing in Only One File (Unmatched Across Sources)")
-            display_unmatched = unmatched_df.drop(columns=["_match_key"], errors="ignore")
-            st.dataframe(display_unmatched, use_container_width=True, hide_index=True)
-            st.download_button(
-                label="📥 Download Unmatched Entries (.csv)",
-                data=display_unmatched.to_csv(index=False).encode("utf-8"),
-                file_name=f"FINCH_Unmatched_Entries_{datetime.now().strftime('%Y%m%d')}.csv",
-                mime="text/csv",
+        s_c1, s_c2, s_c3 = st.columns(3)
+        s_c1.metric("Simulated Revenue", f"{currency}{sim_res['revenue']:,.2f}")
+        s_c2.metric(
+            "Simulated Net Profit",
+            f"{currency}{sim_res['net_profit']:,.2f}" if sim_res["net_profit"] is not None else "Not available",
+        )
+        s_c3.metric(
+            "Simulated Runway",
+            f"{sim_res['runway_months']:.1f} months" if sim_res["runway_months"] is not None else "Not available",
+        )
+
+        st.image(
+            build_what_if_png(
+                base_rev=float(totals.get("total_revenue") or 0.0),
+                sim_rev=float(sim_res["revenue"] or 0.0),
+                base_profit=totals.get("net_profit"),
+                sim_profit=sim_res.get("net_profit"),
+                currency=currency,
+            ),
+            width="stretch",
+        )
+
+        sc_name = st.text_input("Scenario Name", value="Base Case", key="sc_name_input")
+        if st.button("Save this scenario", key="btn_save_scenario"):
+            save_scenario_db(user_email, sc_name.strip() or "Scenario", make_json_safe(sim_res))
+            st.success("Scenario saved.")
+
+        deck_fp = hashlib.sha256(
+            f"{inputs_fingerprint}|rev={rev_adj}|cost={cost_adj}".encode("utf-8")
+        ).hexdigest()
+        if st.button("Generate 12-Slide Executive Deck (.pptx)", key="btn_gen_deck"):
+            struct_adv = (st.session_state.get("advisory_bundle") or {}).get("data", {}).get("structured_advisory")
+            pptx_bytes = create_executive_deck(
+                verified_stats={k: v for k, v in base_kpis.items() if k != "cleaned_df"},
+                currency=currency,
+                source_filename=", ".join(n for n, _ in file_blobs),
+                simulation_result=sim_res,
+                structured_advisory=struct_adv,
             )
-    else:
-        st.info("Upload two or more files (e.g., an Excel ledger and a CSV bank/POS export) in the sidebar to run cross-file matching.")
+            st.session_state["deck_bytes_cache"] = {"fp": deck_fp, "bytes": pptx_bytes}
 
-with tab_deck_whatif:
-    st.header("What-If Scenarios & Presentation Deck Builder")
-    st.write("Adjust 'what if' changes to money coming in and spending—with a live chart—before generating your PowerPoint deck.")
-
-    s_col1, s_col2 = st.columns(2)
-    with s_col1:
-        rev_adj = st.slider("What if Money Coming In changes by (%)", -50, 100, 15)
-    with s_col2:
-        cost_adj = st.slider("What if Total Spending changes by (%)", -50, 100, -10)
-
-    sim_res = run_simulation(totals, rev_adj, cost_adj)
-
-    m_col1, m_col2, m_col3 = st.columns(3)
-    m_col1.metric("What-If Money Coming In", f"₦{sim_res['revenue']:,.2f}", f"{rev_adj:+d}%")
-    m_col2.metric("What-If Total Spending", f"₦{sim_res['costs']:,.2f}", f"{cost_adj:+d}%")
-    m_col3.metric("What-If Money Kept", f"₦{sim_res['net_profit']:,.2f}", f"{sim_res['profit_margin']:.1f}% margin")
-
-    render_live_what_if_chart(totals, sim_res, rev_adj, cost_adj, currency="₦")
-
-    st.markdown("---")
-    st.subheader("Export PowerPoint Presentation (.pptx)")
-
-    if is_master_admin or user_tier in ["pro", "enterprise"]:
-        if st.button("Generate & Download Executive PPTX", type="primary"):
-            with st.spinner("Building PowerPoint presentation with static claymorphic charts..."):
-                bundle = st.session_state.get("last_advisory_bundle") or {}
-                structured = bundle.get("structured") if bundle.get("file_name") == bundle_label else {}
-                series = extract_live_chart_series(cleaned_df)
-                facts_payload = {
-                    "totals": {
-                        "total_revenue": totals.get("total_revenue", 0.0),
-                        "total_costs": totals.get("total_costs", 0.0),
-                        "net_profit": totals.get("net_profit", 0.0),
-                        "profit_margin": totals.get("profit_margin", 0.0),
-                        "cost_known": bool(
-                            totals.get("cost_known", False)
-                            or float(totals.get("total_costs", 0.0) or 0.0) > 0
-                        ),
-                    },
-                    "metadata": {
-                        "data_health_index": int(round(health_score)),
-                        "total_rows": int(len(cleaned_df)),
-                        "missing_cells": int(cleaned_df.isna().sum().sum()) if not cleaned_df.empty else 0,
-                        "duplicate_rows": int(recon_summary.get("total_duplicate_rows", 0)),
-                        "anomaly_count": int(len(outliers)),
-                    },
-                    "revenue_by_category": series["rev_by_cat"],
-                    "trend": {"points": series["trend_points"]},
-                    "anomalies": outliers[:5],
-                    "cash_on_hand": bundle.get("cash_on_hand") if bundle.get("file_name") == bundle_label else None,
-                    "structured_advisory": structured or {},
-                    "slide_talking_points": (structured or {}).get("slide_talking_points") or [],
-                    "active_what_if": {
-                        "label": f"What-If (Money In {rev_adj:+d}%, Spending {cost_adj:+d}%)",
-                        "rev": sim_res.get("revenue", 0.0),
-                        "cost": sim_res.get("costs", 0.0),
-                        "profit": sim_res.get("net_profit", 0.0),
-                        "margin": sim_res.get("profit_margin", 0.0),
-                    },
-                }
-                st.session_state.generated_deck_bytes = create_executive_deck(
-                    facts_payload, currency="₦", filename=bundle_label
-                )
-                st.session_state.generated_deck_name = (
-                    f"FINCH_Executive_Deck_{datetime.now().strftime('%Y%m%d')}.pptx"
-                )
-
-        if st.session_state.generated_deck_bytes:
+        deck_cache = st.session_state.get("deck_bytes_cache")
+        if deck_cache and deck_cache.get("fp") == deck_fp:
             st.download_button(
-                label="📥 Download .pptx Deck",
-                data=st.session_state.generated_deck_bytes,
-                file_name=st.session_state.generated_deck_name or "FINCH_Executive_Deck.pptx",
+                label="Download FINCH Executive Deck (.pptx)",
+                data=deck_cache["bytes"],
+                file_name="FINCH_Executive_Brief.pptx",
                 mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
             )
-    else:
-        render_payment_required_prompt("pro", user_email, is_master_admin)
 
-with tab_history:
-    st.header("Past Audit History")
-    history_records = load_user_history_db(user_email)
-    if history_records:
-        for rec in history_records:
-            with st.expander(f"📁 {rec.get('file_name', 'Audit')} - {rec.get('timestamp', 'Recent')}"):
-                st.write(f"**Money Coming In (Revenue):** ₦{rec.get('total_revenue', 0):,.2f}")
-                st.write(f"**Money Left Over (Net Profit):** ₦{rec.get('net_profit', 0):,.2f}")
-                st.write(f"**Share Kept (Profit Margin):** {rec.get('profit_margin', 0):,.2f}%")
-                st.markdown(f"**Advisory:** {rec.get('advisory', 'N/A')}")
-    else:
-        st.info("No past audit history found for this account.")
+    with tab4:
+        history_rows = load_user_history_db(user_email, limit=15)
+        if not history_rows:
+            st.info("No saved audits yet.")
+        else:
+            for item in history_rows:
+                with st.expander(f"{html.escape(str(item.get('file_name', 'Audit')))} — {html.escape(str(item.get('created_at', '')))}"):
+                    st.markdown(str(item.get("summary_text") or ""))
+
+    if quota_blocked:
+        st.caption("Daily free quota limit active; existing workspace tabs remain accessible.")
+
+
+if __name__ == "__main__":
+    main()
